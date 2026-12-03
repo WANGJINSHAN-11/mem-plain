@@ -1,5 +1,31 @@
 # 更新日志
 
+## v0.7.0 — 2026-11-01
+
+### 为什么
+记忆的瓶颈不是文件大小（搜 450 KB 只要 6 ms），而是**每轮会话都要注入的索引**：
+一条事件约 120 字符 ≈ 75 token，600 条约 4.5 万 token；FACT 里如果塞满"查得到的事实"，读一遍也一样贵。
+所以这一版做两件事：把 JOURNAL 的**条数**当成硬指标来管，把 FACT 里"只在需要时才用"的**资料**挪出去。
+
+### server.py
+- 新增 **`memory_archive_journal(keep=600)`**：把 JOURNAL 里最老的条目搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）。
+  搬之前两个文件都先备份；按 `(ts, text[:80])` 去重，重复调用不会重复归档。
+- `JOURNAL_LIMIT = 600`；`memory_stats` 到 90% 提醒、超限给出明确提示（"调 `memory_archive_journal` 即可"）。
+- `memory_search` 现在**也搜归档事件**：`JOURNAL.archive.jsonl` 按 JSON 解析，query / tag / 日期过滤规则与 JOURNAL 完全一致，结果标注「（归档）」。
+- 新增 **`FACT.detail.md` 资料层**：查得到的事实 / 路径 / 清单放这里，按 `## 小节名` 分节，不进每轮注入。
+  `memory_read` 可直读；`memory_search` 命中小节时给出节名 + 首条命中行。
+- `READABLE` 增加 `FACT.detail.md` 与 `JOURNAL.archive.jsonl`。
+- `memory_stats` 把归档文件单独列一行（体积、条数、时间跨度）。
+- 默认记忆目录从写死的 `E:\memory` 改成 `~/memory`；`MEMORY_DIR` 环境变量仍然优先。
+
+### _test.py
+- 工具清单断言加 `memory_archive_journal`（现在是六个工具）。
+
+### 文档
+- README：工具表补 `memory_archive_journal` 和两个新文件；新增「FACT.detail 资料层」「JOURNAL 条数怎么办」两段；示例路径去掉写死的盘符。
+- 版本号 0.6.1 → 0.7.0。
+
+
 ## v0.6.0 — 2026-10-24
 
 ### server.py

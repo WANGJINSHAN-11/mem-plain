@@ -1,10 +1,10 @@
 {
   "mcpServers": {
     "memory": {
-      "command": "E:\\memory-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["E:\\memory-mcp\\server.py"],
+      "command": "D:\\memory-mcp\\.venv\\Scripts\\python.exe",
+      "args": ["D:\\memory-mcp\\server.py"],
       "env": {
-        "MEMORY_DIR": "E:\\memory"
+        "MEMORY_DIR": "D:\\memory"
       }
     }
   }

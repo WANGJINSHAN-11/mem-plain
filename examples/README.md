@@ -9,7 +9,7 @@
 |---|---|
 | 命令 | `<仓库路径>\.venv\Scripts\python.exe`（macOS/Linux：`<仓库路径>/.venv/bin/python`） |
 | 参数 | `<仓库路径>\server.py`（Windows）或 `<仓库路径>/server.py` |
-| 环境变量 | `MEMORY_DIR=<你的记忆目录>`，例子里写的是 `E:\memory`，改成你自己的 |
+| 环境变量 | `MEMORY_DIR=<你的记忆目录>`，例子里写的是 `D:\memory`，改成你自己的 |
 
 ## 三个客户端
 
@@ -19,7 +19,7 @@
 | Claude Desktop | `claude-desktop.json` | 合并进 `claude_desktop_config.json`（Windows：`%APPDATA%\Claude\claude_desktop_config.json`） |
 | DeepSeek Harness | `deepseek-harness.patch.yml` | 合并进 profile 的 `cordis.patch.yml` |
 
-先把三个文件里的 `E:\memory-mcp` 换成你克隆到的实际路径。
+先把三个文件里的 `D:\memory-mcp` 换成你克隆到的实际路径。
 
 ## 注意
 

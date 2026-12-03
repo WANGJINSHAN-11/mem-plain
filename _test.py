@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-本地自检脚本：在**临时目录**里起一份记忆，走一遍完整的 MCP 握手 + 五个工具。
+本地自检脚本：在**临时目录**里起一份记忆，走一遍完整的 MCP 握手 + 六个工具。
 
 为什么用临时目录：测试会写入 FACT / JOURNAL，绝不能在真实记忆目录上跑
-（真记忆在 E:\\memory，测试跑完临时目录会被删掉）。
+（真记忆在 ~/memory，测试跑完临时目录会被删掉）。
 
 用法：
     .venv\\Scripts\\python.exe _test.py
@@ -25,6 +25,8 @@ for s in (sys.stdout, sys.stderr):
 
 HERE = Path(__file__).parent
 PY = HERE / ".venv" / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+if not PY.exists():          # 没建 venv 时退回当前解释器（前提是它装了 mcp）
+    PY = Path(sys.executable)
 
 tmp = Path(tempfile.mkdtemp(prefix="memory-mcp-test-"))
 env = dict(os.environ, PYTHONIOENCODING="utf-8", MEMORY_DIR=str(tmp))
@@ -67,7 +69,8 @@ try:
     r = recv()
     names = [t["name"] for t in r["result"]["tools"]]
     print("tools/list ->", names)
-    assert names == ["memory_read", "memory_update", "memory_append", "memory_search", "memory_stats"], names
+    assert names == ["memory_read", "memory_update", "memory_append", "memory_search",
+                     "memory_archive_journal", "memory_stats"], names
 
     # 1) 读一个还不存在的文件
     print("memory_read(空) ->", call(3, "memory_read", {"filename": "FACT.md"}))
@@ -131,6 +134,34 @@ try:
     over = call(20, "memory_read", {"filename": "FACT.archive.md", "offset": 999})
     print("memory_read(越界) ->", over)
     assert "超出范围" in over, over
+
+    # 11c) JOURNAL 条数归档（v0.7.0）：搬最老的进 JOURNAL.archive.jsonl，且归档事件照样能搜到
+    jf = tmp / "JOURNAL.jsonl"
+    bulk = "".join(
+        json.dumps({"ts": f"2026-11-{i:02d}T00:00:00.000Z", "tags": ["bulk"], "text": f"批量事件 {i}"},
+                   ensure_ascii=False) + "\n"
+        for i in range(1, 13)
+    )
+    jf.write_text(jf.read_text(encoding="utf-8") + bulk, encoding="utf-8")
+    total_before = len([l for l in jf.read_text(encoding="utf-8").splitlines() if l.strip()])
+    arc = call(23, "memory_archive_journal", {"keep": 10})
+    print("memory_archive_journal ->", arc.strip().splitlines()[0][:100])
+    assert "归档" in arc, arc
+    jarch = tmp / "JOURNAL.archive.jsonl"
+    assert jarch.exists(), "归档文件没生成"
+    n_arch = len([l for l in jarch.read_text(encoding="utf-8").splitlines() if l.strip()])
+    n_main = len([l for l in jf.read_text(encoding="utf-8").splitlines() if l.strip()])
+    print(f"   归档前 {total_before} 条 -> 主 JOURNAL {n_main} 条 / 归档 {n_arch} 条")
+    assert n_main == 10, f"keep=10 后主 JOURNAL 应剩 10 条，实际 {n_main}"
+    assert n_arch == total_before - 10, f"应搬走 {total_before - 10} 条，实际 {n_arch}"
+    # 被搬走的那条应能通过 memory_search 找回，并标注归档
+    hit_arc = call(24, "memory_search", {"query": "批量事件 2", "limit": 3})
+    print("memory_search(归档事件) ->", hit_arc.strip().splitlines()[0][:100])
+    assert "（归档）" in hit_arc, hit_arc
+    # 再调一次：已经不超过 10 条，不应重复搬
+    again = call(25, "memory_archive_journal", {"keep": 10})
+    print("memory_archive_journal(重复) ->", again)
+    assert "不用归档" in again, again
 
     # 12) 记忆体检（只读）
     stats_out = call(16, "memory_stats", {})
