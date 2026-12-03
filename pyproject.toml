@@ -49,4 +49,5 @@ include = [
   "requirements.txt",
   "examples/",
   "templates/",
+  "tools/",
 ]

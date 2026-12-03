@@ -249,9 +249,43 @@ memory-mcp/
 ├── requirements.txt           源码方式的依赖（只有 mcp）
 ├── _test.py                   本地自检：临时目录 + 完整握手 + 六个工具 + 越权断言
 ├── README.md / CHANGELOG.md / LICENSE
+├── tools/                     可视化：把记忆目录画成脑图（纯标准库，零依赖）
+│   ├── memory_brain.py         神经元视图 → 自包含 HTML
+│   ├── memory_map.py           星图视图 → 自包含 HTML
+│   └── curve.py                记忆曲线 S → curve.json（脑图用它算标签亮度）
 ├── examples/                  三个客户端的接入配置示例
 └── templates/                 记忆文件骨架
 ```
+
+---
+
+## 可视化：把记忆画成脑图
+
+记忆是一堆纯文本，读起来没有形状。`tools/` 下有个小工具能把整个记忆目录画成一张**神经元网络图**：
+
+```bash
+# 一个 HTML 文件，双击就开，不联网、不装依赖
+python tools/memory_brain.py
+```
+
+它读 `MEMORY_DIR`（不设就是 `~/memory`），生成 `<MEMORY_DIR>/记忆脑图.html`——单文件自包含，CSS/JS 全内嵌，拷给别人也能看。
+
+图里有什么：
+
+- **胞体** = FACT 的每个 `##` 小节，核在中间，节围着它长
+- **突触簇** = JOURNAL 的标签，按"同一条事件里一起出现"连成簇——一起出现越多，连线越粗
+- **纤维** = 事件把它连过的标签串起来，脉冲沿着纤维传导，经过时点亮胞体
+- **亮度** = 2026-11-10 之后，标签的亮度由**记忆曲线** `S = 权重 × exp(-天数/τ)` 决定：越久越淡，但**不会消失**——淡到最低还留着形状
+
+交互：拖动平移、滚轮缩放、悬停看提示、点击看那条记忆的原文、可以重播一次电位波。
+
+想用星图布局就换 `memory_map.py`，同一份数据另一种画法。想自己控制亮度曲线，先跑一次：
+
+```bash
+python tools/curve.py --write   # 写 curve.json，脑图会读它
+```
+
+三个脚本**只用 Python 标准库**（`json` / `math` / `pathlib` / `datetime`），不需要装 matplotlib、不用起浏览器服务。
 
 ---
 
