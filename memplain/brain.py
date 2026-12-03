@@ -897,9 +897,16 @@ def inject_autorefresh(html: str, key: str) -> str:
     return html
 
 
-def main():
+
+def set_memory_dir(d):
+    """运行时指定记忆目录（MCP server / CLI 用；默认是 $MEMORY_DIR 或 ~/memory）。"""
+    global MEM, OUT
+    MEM = Path(d)
+    OUT = MEM / "记忆脑图.html"
+
+def main(argv=None):
     out = OUT
-    args = sys.argv[1:]
+    args = list(sys.argv[1:] if argv is None else argv)
     if "--out" in args:
         out = Path(args[args.index("--out") + 1])
     data = build_data()
@@ -909,6 +916,7 @@ def main():
     print(f"已生成: {out}  ({len(html.encode('utf-8'))/1024:.1f} KB)")
     print(f"FACT 节: {len(data['fact'])} · archive 节: {len(data['archive'])}")
     print(f"JOURNAL: {data['journal']['count']} 条，标签 {len(data['tags'])} 个，共现连线 {len(data['tagLinks'])} 条")
+    return out
 
 
 if __name__ == "__main__":

@@ -505,6 +505,36 @@ def memory_stats() -> str:
     return "\n".join(out)
 
 
+@mcp.tool(description=(
+    "把整个记忆目录画成一张图，生成单文件自包含 HTML（CSS/JS 全内嵌，双击即看，不联网、不装任何依赖）。"
+    "style='neuron'（默认）= 神经元网络：FACT 每个小节是一个胞体，JOURNAL 标签按「同条事件里一起出现」"
+    "连成突触簇，事件把标签串成纤维，脉冲沿纤维传导并点亮胞体，标签亮度由记忆曲线 S 决定（越久越淡但不消失）；"
+    "style='star' = 同一份数据的星图布局。图里有交互：拖动平移、滚轮缩放、悬停看提示、点击看原文。"
+    "默认写到 <MEMORY_DIR>/记忆脑图.html（star 为 记忆地图.html）。"
+))
+def memory_brain(style: str = "neuron") -> str:
+    import contextlib
+    import io as _io
+
+    from . import brain as _brain
+    from . import starmap as _starmap
+
+    mod = _starmap if str(style).strip().lower().startswith("star") else _brain
+    label = "记忆地图（星图）" if mod is _starmap else "记忆脑图（神经元）"
+    mod.set_memory_dir(MEMORY_DIR)
+    buf = _io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            out = mod.main([])
+    except Exception as exc:  # 生成失败不该把 MCP 连接弄挂
+        return f"{label}生成失败：{type(exc).__name__}: {exc}"
+    if out is None:
+        out = MEMORY_DIR / ("记忆地图.html" if mod is _starmap else "记忆脑图.html")
+    tail = "\n".join(buf.getvalue().strip().splitlines()[-3:])
+    size = _fmt_size(out.stat().st_size) if out.exists() else "?"
+    return f"{label}已生成：{out}（{size}）\n{tail}"
+
+
 def main() -> None:
     if not MEMORY_DIR.exists():
         print(f"警告：记忆目录不存在 {MEMORY_DIR}，已自动创建（空的记忆）。", file=sys.stderr)

@@ -70,7 +70,7 @@ try:
     names = [t["name"] for t in r["result"]["tools"]]
     print("tools/list ->", names)
     assert names == ["memory_read", "memory_update", "memory_append", "memory_search",
-                     "memory_archive_journal", "memory_stats"], names
+                     "memory_archive_journal", "memory_stats", "memory_brain"], names
 
     # 1) 读一个还不存在的文件
     print("memory_read(空) ->", call(3, "memory_read", {"filename": "FACT.md"}))
@@ -168,6 +168,17 @@ try:
     print("memory_stats ->\n" + stats_out)
     assert "FACT.md" in stats_out and "JOURNAL.jsonl" in stats_out, stats_out
     assert "FACT.archive.md" in stats_out, stats_out
+
+    # 13) 记忆脑图（v0.7.0）：内置生成器，写进 MEMORY_DIR，不联网不装依赖
+    brain_out = call(26, "memory_brain", {})
+    print("memory_brain(neuron) ->", brain_out.strip().splitlines()[0][:120])
+    brain_html = tmp / "记忆脑图.html"
+    assert brain_html.exists(), f"没生成脑图：{brain_html}"
+    assert "<html" in brain_html.read_text(encoding="utf-8")[:400].lower(), "生成的不是 HTML"
+    assert brain_html.stat().st_size > 5000, "脑图太小，像是空文件"
+    star_out = call(27, "memory_brain", {"style": "star"})
+    print("memory_brain(star) ->", star_out.strip().splitlines()[0][:120])
+    assert (tmp / "记忆地图.html").exists(), "没生成星图"
 
     print("\n全部断言通过 ✅")
 finally:

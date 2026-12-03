@@ -35,6 +35,9 @@ Changelog = "https://github.com/WANGJINSHAN-11/mem-plain/blob/main/CHANGELOG.md"
 
 [project.scripts]
 memplain = "memplain.server:main"
+memplain-brain = "memplain.brain:main"
+memplain-starmap = "memplain.starmap:main"
+memplain-curve = "memplain.curve:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["memplain"]
@@ -49,5 +52,4 @@ include = [
   "requirements.txt",
   "examples/",
   "templates/",
-  "tools/",
 ]

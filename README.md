@@ -165,7 +165,7 @@ python -m venv .venv
 
 ---
 
-## 六个工具
+## 七个工具
 
 | 工具 | 作用 |
 |---|---|
@@ -175,6 +175,7 @@ python -m venv .venv
 | `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层**；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）；`include_archive=False` 只搜主 JOURNAL |
 | `memory_archive_journal(keep=600)` | **条数归档**：把 `JOURNAL.jsonl` 最老的条目搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）；搬之前两个文件都先备份，按 `(ts, text[:80])` 去重，重复调用不会重复归档 |
 | `memory_stats()` | **记忆体检（只读）**：各文件体积/行数/条数、最后修改时间与距今天数、JOURNAL 首末时间与今日新增（到 600 条的 90% 会提醒）、备份占用；超阈值给整理提示 |
+| `memory_brain(style="neuron")` | **把记忆画成图**：`neuron`（默认）生成神经元网络图、`star` 生成星图，写到 `<MEMORY_DIR>/记忆脑图.html`（星图为 `记忆地图.html`）；单文件自包含，双击即看。见下面「可视化」一节 |
 
 给模型用的习惯：
 
@@ -190,6 +191,7 @@ python -m venv .venv
 | 找已经搬进归档的旧事 | 同上，不用额外参数；需要看原文就 `memory_read(filename="FACT.archive.md")` |
 | 看某个方向最近都发生了什么 | `memory_search(tag="项目")` 或 `memory_search(after="2026-10-01", before="2026-10-31")` |
 | 先看记忆整体状态、该不该整理 | `memory_stats()` |
+| 想“看见”记忆长什么样 | `memory_brain()`，然后打开生成的 HTML |
 | JOURNAL 条数接近上限、要瘦身 | `memory_archive_journal()`（默认留最新 600 条；**搬家不是删除**，归档照样能搜） |
 | 重写整篇 FACT（谨慎） | `memory_update(content="...")` |
 
@@ -243,16 +245,15 @@ memory-mcp/
 ├── memplain/
 │   ├── __init__.py            包入口（导出 main、__version__）
 │   ├── __main__.py            支持 python -m memplain
-│   └── server.py              MCP 服务器主体（约 490 行，中文注释，可当源码读）
+│   ├── server.py              MCP 服务器主体（约 540 行，中文注释，可当源码读）
+│   ├── brain.py               记忆脑图：神经元视图 → 自包含 HTML
+│   ├── starmap.py             记忆星图：另一种布局
+│   └── curve.py               记忆曲线 S → curve.json（脑图用它算标签亮度）
 ├── server.py                  兼容层：老配置里写 server.py 路径照样能跑
 ├── pyproject.toml             打包配置（`pip install memplain`）
 ├── requirements.txt           源码方式的依赖（只有 mcp）
 ├── _test.py                   本地自检：临时目录 + 完整握手 + 六个工具 + 越权断言
 ├── README.md / CHANGELOG.md / LICENSE
-├── tools/                     可视化：把记忆目录画成脑图（纯标准库，零依赖）
-│   ├── memory_brain.py         神经元视图 → 自包含 HTML
-│   ├── memory_map.py           星图视图 → 自包含 HTML
-│   └── curve.py                记忆曲线 S → curve.json（脑图用它算标签亮度）
 ├── examples/                  三个客户端的接入配置示例
 └── templates/                 记忆文件骨架
 ```
@@ -261,31 +262,34 @@ memory-mcp/
 
 ## 可视化：把记忆画成脑图
 
-记忆是一堆纯文本，读起来没有形状。`tools/` 下有个小工具能把整个记忆目录画成一张**神经元网络图**：
+记忆是一堆纯文本，读起来没有形状。`memory_brain` 把它画成一张**神经元网络图**：
 
-```bash
-# 一个 HTML 文件，双击就开，不联网、不装依赖
-python tools/memory_brain.py
+```
+你在客户端里说一句：画一下我的记忆
+→ memory_brain()
+→ 已生成：<MEMORY_DIR>/记忆脑图.html（91.3 KB）
 ```
 
-它读 `MEMORY_DIR`（不设就是 `~/memory`），生成 `<MEMORY_DIR>/记忆脑图.html`——单文件自包含，CSS/JS 全内嵌，拷给别人也能看。
+生成的是**单文件自包含 HTML**——CSS/JS 全内嵌，双击就开，不联网、不装依赖、不用起本地服务。拷给别人也能看。
 
 图里有什么：
 
-- **胞体** = FACT 的每个 `##` 小节，核在中间，节围着它长
-- **突触簇** = JOURNAL 的标签，按"同一条事件里一起出现"连成簇——一起出现越多，连线越粗
-- **纤维** = 事件把它连过的标签串起来，脉冲沿着纤维传导，经过时点亮胞体
-- **亮度** = 2026-11-10 之后，标签的亮度由**记忆曲线** `S = 权重 × exp(-天数/τ)` 决定：越久越淡，但**不会消失**——淡到最低还留着形状
+- **胞体** = `FACT.md` 的每个 `##` 小节，核心在中间，小节围着它长
+- **突触簇** = `JOURNAL.jsonl` 的标签，按「同一条事件里一起出现」连成簇——一起出现越多，连线越粗
+- **纤维** = 事件把它连过的标签串成线，脉冲沿着纤维传导，经过时点亮胞体
+- **亮度** = 标签的亮度由**记忆曲线** `S = 权重 × exp(-天数/τ)` 决定：越久越淡，但**不会消失**——淡到最低仍留着形状
 
-交互：拖动平移、滚轮缩放、悬停看提示、点击看那条记忆的原文、可以重播一次电位波。
+交互：拖动平移、滚轮缩放、悬停看提示、点击看那条记忆的原文、可以重播一次电位波。页面每 5 分钟自动重载（保留缩放和视角），记忆更新了不用手动刷。
 
-想用星图布局就换 `memory_map.py`，同一份数据另一种画法。想自己控制亮度曲线，先跑一次：
+`memory_brain(style="star")` 是同一份数据的星图布局，写到 `记忆地图.html`。
+
+只想算曲线、不画图：
 
 ```bash
-python tools/curve.py --write   # 写 curve.json，脑图会读它
+memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 ```
 
-三个脚本**只用 Python 标准库**（`json` / `math` / `pathlib` / `datetime`），不需要装 matplotlib、不用起浏览器服务。
+三个生成器（`memplain/brain.py`、`memplain/starmap.py`、`memplain/curve.py`）**只用 Python 标准库**（`json` / `math` / `os` / `sys` / `pathlib` / `datetime`），不依赖 matplotlib，也不需要浏览器服务。装完包就带着，命令行入口是 `memplain-brain` / `memplain-starmap` / `memplain-curve`。
 
 ---
 

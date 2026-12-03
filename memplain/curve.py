@@ -110,7 +110,15 @@ def load_rows():
     return rows
 
 
-def main():
+
+def set_memory_dir(d):
+    """运行时指定记忆目录（MCP server / CLI 用；默认是 $MEMORY_DIR 或 ~/memory）。"""
+    global MEM, OUT
+    MEM = Path(d)
+    OUT = MEM / "curve.json"
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     events = score_events(load_rows())
     events.sort(key=lambda x: x["S"])
     n = len(events)
@@ -124,7 +132,7 @@ def main():
         top = sorted(lst, key=lambda x: -x["S"])[:2]
         month_top[m] = [{"ts": t["ts"], "S": t["S"], "gist": t["gist"]} for t in top]
 
-    if "--write" in sys.argv:
+    if "--write" in argv:
         data = {
             "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "events": {e["ts"]: {"S": e["S"], "gist": e["gist"], "tags": e["tags"]} for e in events},
