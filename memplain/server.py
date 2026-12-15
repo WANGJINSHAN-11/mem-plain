@@ -29,6 +29,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from . import feedback as _feedback
 from . import index as _index
 from .store import MemoryStore, PathError, fmt_size, norm
 
@@ -218,7 +219,9 @@ def memory_append(text: str, tags: list[str] | None = None, merge: bool = True) 
     "query 为空时只按 tag / 日期过滤 JOURNAL（= 列出某段时间的事）。"
     "tag 可写多个（逗号分隔），命中任一即可；after / before 用 YYYY-MM-DD（本地日期，含当天）。"
     "include_archive=False 只搜主 JOURNAL（不搜归档事件与归档文件）。"
-    "返回最近 limit 条事件（带时间戳与 tags）和命中行。大小写不敏感的普通子串匹配，不是语义检索。"
+    "返回最近 limit 条事件（带时间戳与 tags）和命中行；每条命中都带一个 [id: …] 标识"
+    "（内容或行号变了会自动失效），取用后可回调 memory_feedback 回报。"
+    "大小写不敏感的普通子串匹配，不是语义检索。"
 ))
 def memory_search(
     query: str = "",
@@ -360,6 +363,14 @@ def memory_stats() -> str:
         latest = max(notes, key=lambda p: p.stat().st_mtime)
         out.append(f"notes/：{len(notes)} 篇，共 {fmt_size(total_n)}，最新 {latest.name}")
 
+    fb = _feedback.feedback_stats(MEMORY_DIR)
+    if fb["total"]:
+        last = str(fb["last_feedback_at"] or "?")[:10]
+        out.append(f"取用反馈：{fb['total']} 条（used {fb['used']} / modified {fb['modified']} / "
+                   f"unused {fb['unused']}），最近 {last}")
+    else:
+        out.append("取用反馈：0 条")
+
     baks = [p for p in MEMORY_DIR.iterdir() if p.is_file() and ".bak" in p.name]
     if baks:
         total = sum(p.stat().st_size for p in baks)
@@ -406,6 +417,33 @@ def memory_brain(style: str = "neuron") -> str:
 ))
 def memory_digest(recent: int = 10) -> str:
     return _index.digest(STORE, recent=recent)
+
+
+@mcp.tool(description=(
+    "取用反馈：回报 memory_search 命中的条目里，哪些真的被用上了（知识工程闭环的最后一环）。"
+    "verdict 只能是 used（用了）/ modified（改了再用）/ unused（没用上）。"
+    "id 传一条，ids 传多条；ID 必须是 memory_search 结果里 [id: …] 的原样值。"
+    "只追加写 <记忆目录>/feedback.jsonl（不碰任何记忆正文、不进注入、不影响搜索排序）。"
+    "ID 会按条目当前内容与位置校验：内容或行号变了 ID 就失效，整批无效时一条都不写。"
+))
+def memory_feedback(verdict: str, id: str = "", ids: list[str] | None = None,
+                    note: str = "", query: str = "") -> str:
+    v = str(verdict or "").strip().lower()
+    if v not in _feedback.VALID_VERDICTS:
+        return f"拒绝：verdict 只能是 used / modified / unused，收到 {verdict!r}"
+    raw = ([str(id).strip()] if id else []) + [str(x).strip() for x in (ids or [])]
+    if not raw:
+        return "拒绝：id 和 ids 不能同时为空"
+    if any(not x for x in raw):
+        return "拒绝：id/ids 里不能有空字符串"
+    uniq = list(dict.fromkeys(raw))
+    invalid = _index.validate_entry_ids(STORE, uniq)
+    if invalid:
+        shown = "；".join(invalid[:5]) + ("…" if len(invalid) > 5 else "")
+        return f"拒绝：{len(invalid)} 个 id 当前无效或已失效（整批未写入）：{shown}"
+    records = [_feedback.build_feedback_record(mid, v, query=query, note=note) for mid in uniq]
+    n = _feedback.append_feedback(STORE.root, records)
+    return f"已记录 {n} 条取用反馈（verdict={v}，id 已按当前内容校验通过）"
 
 
 def main() -> None:

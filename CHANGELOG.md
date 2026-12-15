@@ -1,5 +1,37 @@
 # 更新日志
 
+## 未发布
+
+### 为什么
+搜索（`memory_search`）是知识工程的前三环：采集 → 组织 → 检索。缺的第四环是**取用反馈**——
+调用方用完一条记忆后，没有任何途径告诉系统"这条用上了 / 改了再用 / 没用上"。
+这一版补上闭环，同时给每条检索结果一个**可校验的稳定 ID**。
+
+### 新增：`memory_feedback(verdict, id="", ids=None, note="", query="")`
+- `verdict` 只能是 `used`（用了）/ `modified`（改了再用）/ `unused`（没用上）。
+- 只追加写 `<记忆目录>/feedback.jsonl`，不碰任何记忆正文、不进注入、不影响搜索排序；
+  同一条目可多次评价（追加日志，不覆盖）。
+- ID 按**当前内容与位置**校验（`v1:<码>:<相对路径>:L<行号>:<内容 SHA-256 前 16 位>`）；
+  内容或行号变了 ID 就失效；整批里只要有一个无效就**一条都不写**。
+- 同批重复的 ID 只记一次。
+
+### `memory_search` 返回 ID
+- 每类命中行尾带 `[id: …]`（JOURNAL / 归档事件 / `*.archive.md` / FACT.detail 节 / notes 行），
+  可直接拿来回调 `memory_feedback`。
+
+### `memory_stats`
+- 追加一行取用反馈摘要：总条数、used / modified / unused 计数、最近一次反馈时间。
+
+### 新文件 / 改动
+- 新增 **`memplain/feedback.py`**：反馈日志的构建、跨进程加锁追加（Windows `msvcrt` / POSIX `fcntl`）、
+  容错读取、统计。纯标准库。
+- `memplain/index.py`：新增 ID 生成（`make_entry_id` / `_journal_event_id`）、`_collect_valid_ids`、
+  `validate_entry_ids`、`_detail_sections`；数据类补充 `line` / `id` 字段；`render_search` 输出 ID 与提示。
+- `memplain/server.py`：注册 `memory_feedback`；`memory_stats` 加反馈摘要；`memory_search` 描述提 ID。
+- `_test.py`：工具清单断言加 `memory_feedback`；新增 ID 生成、反馈写入、非法输入拒绝、
+  批量去重、失效 ID 拒绝、反馈不污染搜索的断言。
+- README：工具表第八 → 第九个工具，补 `memory_feedback` 用法与 `feedback.jsonl` 说明。
+
 ## v0.8.0 — 2026-12-15
 
 ### 为什么

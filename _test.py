@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-本地自检脚本：在**临时目录**里起一份记忆，走一遍完整的 MCP 握手 + 六个工具。
+本地自检脚本：在**临时目录**里起一份记忆，走一遍完整的 MCP 握手 + 九个工具。
 
 为什么用临时目录：测试会写入 FACT / JOURNAL，绝不能在真实记忆目录上跑
 （真记忆在 ~/memory，测试跑完临时目录会被删掉）。
@@ -70,7 +70,8 @@ try:
     names = [t["name"] for t in r["result"]["tools"]]
     print("tools/list ->", names)
     assert names == ["memory_read", "memory_update", "memory_append", "memory_search",
-                     "memory_archive_journal", "memory_stats", "memory_brain", "memory_digest"], names
+                     "memory_archive_journal", "memory_stats", "memory_brain", "memory_digest",
+                     "memory_feedback"], names
 
     # 1) 读一个还不存在的文件
     print("memory_read(空) ->", call(3, "memory_read", {"filename": "FACT.md"}))
@@ -214,6 +215,62 @@ try:
             bad_lines += 1
     print("append 换行保护 ->", "OK" if bad_lines == 0 else f"坏行 {bad_lines}")
     assert bad_lines == 0, "追加后出现坏行（JSON 粘连）"
+
+    # 17) 取用反馈（v0.9.0）：search 结果带 [id: …] → memory_feedback → feedback.jsonl
+    import re
+    hit1 = call(33, "memory_search", {"query": "自检", "limit": 3})
+    ids1 = re.findall(r"\[id: (v1:[^\]]+)\]", hit1)
+    print("memory_search(id) ->", ids1[:1])
+    assert ids1, f"search 结果里没有 [id: …]：{hit1[:200]}"
+    id1 = ids1[0]
+    fb1 = call(34, "memory_feedback", {"verdict": "used", "id": id1, "note": "自检测试"})
+    print("memory_feedback ->", fb1)
+    assert "已记录 1 条" in fb1, fb1
+    fb_file = tmp / "feedback.jsonl"
+    assert fb_file.exists(), "feedback.jsonl 没生成"
+    recs = [json.loads(l) for l in fb_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(recs) == 1 and recs[0]["verdict"] == "used" and recs[0]["id"] == id1, recs
+
+    stats_fb = call(35, "memory_stats", {})
+    print("memory_stats(反馈) ->", [l for l in stats_fb.splitlines() if "取用反馈" in l])
+    assert "取用反馈：1 条（used 1" in stats_fb, stats_fb
+
+    # 非法 verdict / 空 id / 不存在的 id → 拒绝，且不写文件
+    bad_v = call(36, "memory_feedback", {"verdict": "nope", "id": id1})
+    assert "拒绝" in bad_v, bad_v
+    empty_id = call(37, "memory_feedback", {"verdict": "used"})
+    assert "拒绝" in empty_id, empty_id
+    forged = call(38, "memory_feedback", {"verdict": "used", "id": "v1:j:JOURNAL.jsonl:L1:0000000000000000"})
+    print("memory_feedback(无效 ID) ->", forged)
+    assert "拒绝" in forged and "无效" in forged, forged
+    n_before = len([l for l in fb_file.read_text(encoding="utf-8").splitlines() if l.strip()])
+    assert n_before == 1, f"被拒绝的调用不该写入，实际 {n_before}"
+
+    # 批量 + 去重：同一批里重复的 id 只记一次
+    hit2 = call(39, "memory_search", {"query": "今天下雨", "limit": 3})
+    id2 = re.findall(r"\[id: (v1:[^\]]+)\]", hit2)[0]
+    fb_batch = call(40, "memory_feedback", {"verdict": "modified", "ids": [id1, id1, id2]})
+    print("memory_feedback(批量) ->", fb_batch)
+    assert "已记录 2 条" in fb_batch, fb_batch
+    recs = [json.loads(l) for l in fb_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(recs) == 3 and [r["verdict"] for r in recs].count("modified") == 2, recs
+
+    # 内容变了 → 旧 ID 失效（id 里带着条目所在文件，按它去改）
+    jp3 = tmp / id2.split(":")[2]
+    jlines = jp3.read_text(encoding="utf-8").splitlines()
+    for i, ln in enumerate(jlines):
+        if "今天下雨" in ln:
+            e = json.loads(ln)
+            e["text"] += "（已改）"
+            jlines[i] = json.dumps(e, ensure_ascii=False)
+    jp3.write_text("\n".join(jlines) + "\n", encoding="utf-8")
+    stale = call(41, "memory_feedback", {"verdict": "used", "id": id2})
+    print("memory_feedback(失效 ID) ->", stale)
+    assert "拒绝" in stale and "失效" in stale, stale
+
+    # 取用反馈只进 feedback.jsonl，不污染记忆搜索
+    fb_search = call(42, "memory_search", {"query": "自检测试"})
+    assert "没找到" in fb_search, fb_search
 
     print("\n全部断言通过 ✅")
 finally:
