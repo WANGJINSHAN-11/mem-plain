@@ -1,5 +1,35 @@
 # 更新日志
 
+## v0.8.0 — 2026-12-15
+
+### 为什么
+v0.7.0 之前，读、写、搜、归档、体检、画图全挤在 `server.py` 一个文件里（约 540 行），
+每次加功能都要在同一个文件里改多处；`notes/`（手写笔记）也没进读取白名单和搜索范围。
+这一版做的是**底层重构**：把存储和检索拆出去，工具名和文件格式保持不变。
+
+### 新文件
+- **`memplain/store.py`**（存储层）：`MemoryStore` 封装路径解析、读取、原子写、备份、追加。
+  - `READABLE` 白名单 = FACT / FACT.detail / FACT.archive / JOURNAL / JOURNAL.archive / SOUL / USER，**加上 `notes/*.md`**；
+    `notes/../FACT.md` 这类越权路径被拒。
+  - 写入走临时文件 + `os.replace`（原子写），覆盖前自动 `.bak-<时间戳>`。
+  - `append_lines` 在末尾缺换行时先补 — 修掉「两条 JSON 粘成一行」的可能。
+- **`memplain/index.py`**（检索/摘要层）：`search()`（JOURNAL + 归档事件 + `*.archive.md` + FACT.detail 按节 + `notes/*.md`）、
+  `render_search()`、`digest()`。`include_archive` 现在同时管归档事件与归档文件（旧版只有前者受控）。
+- **`memplain/server.py`**：从 540 行减到薄壳，只管 MCP 工具注册与参数校验。
+
+### 新工具（第八个）
+- **`memory_digest(recent=10)`**：开场 / 压缩后的一页回顾——FACT.md 的 `##` 目录（带行号）、
+  最近 N 条 JOURNAL、`notes/` 列表。比整篇注入省 token。
+- `memory_read` 可读 `notes/<名称>.md`；`memory_search` 新增 `include_notes=True`，命中会单独列「notes 命中」。
+
+### _test.py
+- 工具清单断言加 `memory_digest`。
+- 新增：notes 读写/搜索/越权、`memory_digest` 内容、JOURNAL 末尾缺换行时 append 不产生坏行。
+
+### 文档
+- README：工具表补 `memory_digest`、`notes/` 目录说明、项目结构（store.py / index.py）。
+- 版本号 0.7.0 → 0.8.0。
+
 ## v0.7.0 — 2026-11-01
 
 ### 为什么

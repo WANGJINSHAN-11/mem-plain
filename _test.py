@@ -70,13 +70,13 @@ try:
     names = [t["name"] for t in r["result"]["tools"]]
     print("tools/list ->", names)
     assert names == ["memory_read", "memory_update", "memory_append", "memory_search",
-                     "memory_archive_journal", "memory_stats", "memory_brain"], names
+                     "memory_archive_journal", "memory_stats", "memory_brain", "memory_digest"], names
 
     # 1) 读一个还不存在的文件
     print("memory_read(空) ->", call(3, "memory_read", {"filename": "FACT.md"}))
 
     # 2) 写 FACT（旧文件不存在 ⇒ 应成功）。要写到 3KB 以上，缩水闸门才有得比
-    print("memory_update ->", call(4, "memory_update", {"content": "第一条长期记忆，用来占位。\n" * 200}))
+    print("memory_update ->", call(4, "memory_update", {"content": "## 身份\n第一条长期记忆，用来占位。\n" + "占位行。\n" * 400}))
 
     # 3) 再写一次小内容（旧内容已 > 3KB ⇒ 应被缩水闸门拒绝）
     print("memory_update(缩水) ->", call(5, "memory_update", {"content": "x"}))
@@ -179,6 +179,41 @@ try:
     star_out = call(27, "memory_brain", {"style": "star"})
     print("memory_brain(star) ->", star_out.strip().splitlines()[0][:120])
     assert (tmp / "记忆地图.html").exists(), "没生成星图"
+
+    # 14) notes/ 笔记：可读 + 可搜（v0.8.0）
+    (tmp / "notes").mkdir(exist_ok=True)
+    (tmp / "notes" / "2026-12-12-test-notes.md").write_text(
+        "# 测试笔记\n\n- 这条里有关键词 鹈鹕骑车\n", encoding="utf-8")
+    note_read = call(28, "memory_read", {"filename": "notes/2026-12-12-test-notes.md"})
+    print("memory_read(notes) ->", note_read.strip().splitlines()[-1][:60])
+    assert "鹈鹕骑车" in note_read, note_read
+    note_hit = call(29, "memory_search", {"query": "鹈鹕骑车"})
+    print("memory_search(notes) ->", note_hit.strip().splitlines()[-1][:100])
+    assert "notes 命中" in note_hit and "notes/2026-12-12-test-notes.md" in note_hit, note_hit
+    bad_note = call(30, "memory_read", {"filename": "notes/../FACT.md"})
+    print("memory_read(notes 越权) ->", bad_note)
+    assert "拒绝" in bad_note, bad_note
+
+    # 15) 摘要（开场/压缩后回顾，v0.8.0）
+    dig = call(31, "memory_digest", {"recent": 3})
+    print("memory_digest ->\n" + dig[:300])
+    assert "FACT.md 目录" in dig and "JOURNAL" in dig and "notes/" in dig, dig
+
+    # 16) 追加换行保护（v0.8.0）：JOURNAL 末尾缺换行时再 append，不把两条 JSON 粘成一行
+    jp2 = tmp / "JOURNAL.jsonl"
+    orig = jp2.read_text(encoding="utf-8").rstrip("\n")
+    jp2.write_text(orig, encoding="utf-8")
+    call(32, "memory_append", {"text": "换行保护测试事件", "tags": ["nl"], "merge": False})
+    bad_lines = 0
+    for ln in jp2.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            json.loads(ln)
+        except json.JSONDecodeError:
+            bad_lines += 1
+    print("append 换行保护 ->", "OK" if bad_lines == 0 else f"坏行 {bad_lines}")
+    assert bad_lines == 0, "追加后出现坏行（JSON 粘连）"
 
     print("\n全部断言通过 ✅")
 finally:

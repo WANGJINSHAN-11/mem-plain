@@ -37,7 +37,8 @@ python -m memplain                    # 模块方式
 A **local-first, plain-text long-term memory server** for any MCP client (Cherry Studio, Claude Desktop, DeepSeek Harness, …). Memory lives in four human-readable files under `MEMORY_DIR` — `FACT.md`, `JOURNAL.jsonl`, `SOUL.md`, `USER.md` — so you can open, edit, back up and `git diff` it.
 
 - No database, no vector store, no network calls.
-- Five tools: `memory_read`, `memory_update`, `memory_append`, `memory_search`, `memory_stats`.
+- Eight tools: `memory_read`, `memory_update`, `memory_append`, `memory_search`, `memory_stats`, `memory_archive_journal`, `memory_brain`, `memory_digest`.
+- Portable paths: `MEMORY_DIR` env var; memory is plain files, so it syncs by `git` alone.
 - Safety: shrink protection on `FACT.md` (refuses writes that shrink it below 1 KB or to less than 1/3 of its size), automatic `*.bak-<timestamp>` backup before every overwrite, read whitelist.
 - Requires Python ≥ 3.10 and `mcp >= 2.3.0`.
 
@@ -165,17 +166,18 @@ python -m venv .venv
 
 ---
 
-## 七个工具
+## 八个工具
 
 | 工具 | 作用 |
 |---|---|
-| `memory_read(filename="FACT.md", tail=0, offset=0, limit=0)` | 读记忆文件；`tail=N` 读末尾 N 行；`offset`/`limit` 按行号读一段（读归档时最省 token）。可读 `FACT.md` / `FACT.detail.md` / `FACT.archive.md` / `JOURNAL.jsonl` / `JOURNAL.archive.jsonl` / `SOUL.md` / `USER.md` |
+| `memory_read(filename="FACT.md", tail=0, offset=0, limit=0)` | 读记忆文件；`tail=N` 读末尾 N 行；`offset`/`limit` 按行号读一段（读归档时最省 token）。可读 `FACT.md` / `FACT.detail.md` / `FACT.archive.md` / `JOURNAL.jsonl` / `JOURNAL.archive.jsonl` / `SOUL.md` / `USER.md` / `notes/<名称>.md` |
 | `memory_update(content)` | 整篇覆盖 `FACT.md`；**写入前自动备份** + **缩水保护** |
 | `memory_append(text, tags=[], merge=True)` | 往 `JOURNAL.jsonl` 追加一条事件；**默认「巩固」**：与今天某条相似度 ≥90% 就并进那条，不新增 |
 | `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层**；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）；`include_archive=False` 只搜主 JOURNAL |
 | `memory_archive_journal(keep=600)` | **条数归档**：把 `JOURNAL.jsonl` 最老的条目搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）；搬之前两个文件都先备份，按 `(ts, text[:80])` 去重，重复调用不会重复归档 |
 | `memory_stats()` | **记忆体检（只读）**：各文件体积/行数/条数、最后修改时间与距今天数、JOURNAL 首末时间与今日新增（到 600 条的 90% 会提醒）、备份占用；超阈值给整理提示 |
 | `memory_brain(style="neuron")` | **把记忆画成图**：`neuron`（默认）生成神经元网络图、`star` 生成星图，写到 `<MEMORY_DIR>/记忆脑图.html`（星图为 `记忆地图.html`）；单文件自包含，双击即看。见下面「可视化」一节 |
+| `memory_digest(recent=10)` | **一页摘要**：FACT.md 的 `##` 目录（带行号）+ 最近 N 条 JOURNAL + `notes/` 列表；开场或上下文压缩后回顾用，比整篇注入省 token |
 
 给模型用的习惯：
 
@@ -194,6 +196,8 @@ python -m venv .venv
 | 想“看见”记忆长什么样 | `memory_brain()`，然后打开生成的 HTML |
 | JOURNAL 条数接近上限、要瘦身 | `memory_archive_journal()`（默认留最新 600 条；**搬家不是删除**，归档照样能搜） |
 | 重写整篇 FACT（谨慎） | `memory_update(content="...")` |
+| 开场先看一页摘要（FACT 目录 + 最近事件 + notes） | `memory_digest(recent=10)` |
+| 读手写笔记 | `memory_read(filename="notes/你写的笔记.md")` |
 
 ---
 
@@ -209,7 +213,8 @@ python -m venv .venv
 ├── JOURNAL.jsonl           事件日志：每行一条 JSON（只追加）
 ├── JOURNAL.archive.jsonl   归档事件（可选）：memory_archive_journal 搬出来的老条目，memory_search 照样搜得到
 ├── SOUL.md                 人格定义（只读）
-└── USER.md                 用户档案（只读）
+├── USER.md                 用户档案（只读）
+└── notes/                  手写笔记（可选）：`memory_read(filename="notes/xxx.md")` 读，`memory_search` 默认也搜
 ```
 
 `JOURNAL.jsonl` 每行格式（时间戳统一 **UTC、`Z` 结尾、毫秒**，方便跨机器合并排序）：
@@ -232,7 +237,7 @@ python -m venv .venv
 
 1. 🔒 **缩水保护**：`memory_update` 若发现新内容不足 1KB、且旧内容是它的 **3 倍以上**，直接拒绝——防一次误写/截断毁掉全部记忆。真要整篇覆盖，请直接编辑文件（记得先备份）。
 2. 💾 **自动备份**：每次覆盖写入前，旧文件先备份成 `FACT.md.bak-<时间戳>`。
-3. 📖 **读取白名单**：`memory_read` 只能读 FACT / FACT.detail / FACT.archive / JOURNAL / JOURNAL.archive / SOUL / USER，`../../secret.txt` 这类越权路径会被拒。
+3. 📖 **读取白名单**：`memory_read` 只能读 FACT / FACT.detail / FACT.archive / JOURNAL / JOURNAL.archive / SOUL / USER 以及 `notes/*.md`，`../../secret.txt` 这类越权路径会被拒。
 4. 🏠 **数据不出本机**：服务器只读写本地文件，没有任何网络请求。
 5. 🔧 **路径不写死**：`MEMORY_DIR` 环境变量，换机器只改一处。
 
@@ -245,14 +250,16 @@ memory-mcp/
 ├── memplain/
 │   ├── __init__.py            包入口（导出 main、__version__）
 │   ├── __main__.py            支持 python -m memplain
-│   ├── server.py              MCP 服务器主体（约 540 行，中文注释，可当源码读）
+│   ├── store.py               存储层：路径解析、原子写、备份、追加、notes/
+│   ├── index.py               检索/摘要：search、render_search、digest
+│   ├── server.py              MCP 工具注册与参数校验（薄壳）
 │   ├── brain.py               记忆脑图：神经元视图 → 自包含 HTML
 │   ├── starmap.py             记忆星图：另一种布局
 │   └── curve.py               记忆曲线 S → curve.json（脑图用它算标签亮度）
 ├── server.py                  兼容层：老配置里写 server.py 路径照样能跑
 ├── pyproject.toml             打包配置（`pip install memplain`）
 ├── requirements.txt           源码方式的依赖（只有 mcp）
-├── _test.py                   本地自检：临时目录 + 完整握手 + 六个工具 + 越权断言
+├── _test.py                   本地自检：临时目录 + 完整握手 + 八个工具 + 越权断言
 ├── README.md / CHANGELOG.md / LICENSE
 ├── examples/                  三个客户端的接入配置示例
 └── templates/                 记忆文件骨架
@@ -318,7 +325,7 @@ memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前 **v0.7.0**（2026-11-01）。
+见 [CHANGELOG.md](CHANGELOG.md)。当前 **v0.8.0**（2026-12-15）。
 
 ## 许可
 

@@ -1,48 +1,46 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-memory-mcp —— 从零写的一个"长期记忆"MCP 服务器
+memory-mcp —— 本地纯文本长期记忆 MCP 服务器
 
-作用：把一组纯文本记忆文件（FACT / JOURNAL / SOUL / USER）暴露成 MCP 工具，
+作用：把一组纯文本记忆文件（FACT / JOURNAL / SOUL / USER / notes）暴露成 MCP 工具，
       任何支持 MCP 的客户端（Cherry Studio、DeepSeek Harness、Claude Desktop 等）接上就能读写。
 
 记忆位置：默认 ~/memory，可用环境变量 MEMORY_DIR 覆盖。
 传输方式：stdio（客户端启动本进程，通过标准输入输出收发 JSON-RPC）。
 依赖：mcp >= 2.3.0（用的是 McpServer 新接口，mcp 1.x 的 FastMCP 不兼容）。
 
+结构（v0.8.0 起）：
+  store.py  存储层（路径白名单、原子写、备份、追加换行保护）
+  index.py  检索层（JOURNAL / 归档 / 资料层 / notes 统一检索）+ digest 摘要
+  server.py 本文件：MCP 工具薄层，只做参数校验和输出拼接
+
 ⚠️ 数据永远不离开本机 —— 本文件可以公开，记忆文件绝不上传。
 """
 
+import contextlib
 import difflib
+import io as _io
 import json
-import os
-import re
-import shutil
 import sys
-from datetime import date, datetime, timezone
+import threading
+from datetime import datetime
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
+from . import index as _index
+from .store import MemoryStore, PathError, fmt_size, norm
+
 # ─────────────────────────── 配置 ───────────────────────────
-MEMORY_DIR = Path(os.environ.get("MEMORY_DIR") or (Path.home() / "memory"))
-
-FACT_FILE = MEMORY_DIR / "FACT.md"          # 长期记忆（整篇覆盖）
-JOURNAL_FILE = MEMORY_DIR / "JOURNAL.jsonl"  # 事件日志（逐行追加）
-# 归档事件：从 JOURNAL 搬出来的旧条目。不进每次会话的注入索引，但 memory_search 照样能搜到
-JOURNAL_ARCHIVE_FILE = MEMORY_DIR / "JOURNAL.archive.jsonl"
-
-# 允许通过 memory_read 读的文件白名单（防越权读别的文件）；归档文件也可读
-READABLE = {"FACT.md", "FACT.detail.md", "FACT.archive.md", "JOURNAL.jsonl", "JOURNAL.archive.jsonl", "SOUL.md", "USER.md"}
-# FACT 的资料层：查得到的事实/路径/清单，不进每轮注入，按需读（2026-11-10 起）
-DETAIL_FILE = MEMORY_DIR / "FACT.detail.md"
+STORE = MemoryStore()
+MEMORY_DIR: Path = STORE.root
 
 # JOURNAL 的条数上限：超过就用 memory_archive_journal 把最老的挪进归档
 # （瓶颈不在文件大小——搜 450KB 只要 6ms；瓶颈是每轮会话都要注入的"索引"，一条约 120 字符 ≈ 75 token）
 JOURNAL_LIMIT = 600
 # 归档时的保留条数下限：防 keep 传成 0/负数把 JOURNAL 一次剃光
 JOURNAL_KEEP_MIN = 10
-
 
 # 缩水闸门：新 FACT 小于 1KB 且旧的大于它 3 倍时，拒绝覆盖（防写坏/截断）
 MIN_FACT_BYTES = 1024
@@ -55,67 +53,23 @@ mcp = MCPServer("memory")
 
 
 def _now() -> str:
-    """当前时间，本地时区 ISO 格式（带 +08:00 偏移，例如 2026-10-25T00:39:01.601+08:00）。
-
-    为什么不再写 UTC 的 "Z"：外部消费方（Cherry 侧界面、别的 agent）常直接取 ts 的前 10 个
-    字符当日期显示。凌晨 0–8 点写出的条目，UTC 日期会落到前一天（本地 2026-10-25 00:39
-    → "2026-10-24T16:39Z"），于是被误读成"昨天说的"。带偏移写出来仍是合法 ISO 8601，
-    绝对时间完全不变（本文件 _day_of() 会 astimezone 再取本地日期，结果一致），
-    但"截前 10 字符"的消费方也能拿到正确的本地日期。
-    """
+    """当前时间，本地时区 ISO 格式（带 +08:00 偏移，例如 2026-10-25T00:39:01.601+08:00）。"""
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
-def _backup(path: Path) -> str | None:
-    """写入前先备份（文件名带日期）。返回备份路径，没写成功返回 None。"""
-    if not path.exists():
-        return None
-    bak = path.with_suffix(path.suffix + f".bak-{datetime.now():%Y%m%d-%H%M%S}")
-    shutil.copy2(path, bak)
-    return str(bak)
-
-
-def _fmt_size(n: int) -> str:
-    """字节数转人读格式。"""
-    if n < 1024:
-        return f"{n} B"
-    if n < 1024 * 1024:
-        return f"{n / 1024:.1f} KB"
-    return f"{n / 1024 / 1024:.2f} MB"
-
-
-def _norm(s: str) -> str:
-    """归一化：小写 + 去掉空白与标点，只留比对用的“字”。"""
-    return re.sub(r"[\s\W_]+", "", s.lower())
-
-
-def _day_of(ts: str) -> date | None:
-    """JOURNAL 里的 UTC 时间戳 → 本地日期。解析失败返回 None。"""
-    try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone().date()
-    except (ValueError, TypeError):
-        return None
-
-
-def _parse_day(s: str) -> date | None:
-    """把 YYYY-MM-DD / YYYY/MM/DD 解析成本地日期；空串或非法返回 None。"""
-    s = (s or "").strip()
-    if not s:
-        return None
-    try:
-        return datetime.strptime(s.replace("/", "-"), "%Y-%m-%d").date()
-    except ValueError:
-        return None
-
+# ── 巩固：今天已有高度相似的条目就并进去 ─────────────────────
 
 def _merge_into_today(text: str, tags: list[str]) -> str | None:
-    """「巩固」：今天已有高度相似的条目就并进去，返回提示文案；没有就返回 None。
+    """返回提示文案；没有可合并的条目返回 None。
 
     只回看最近 500 行、碰到更早的日期就停 —— 巩固的是“同一天里反复出现的事”。
     """
+    jp = STORE.journal()
+    if not jp.exists():
+        return None
     today = datetime.now().date()
-    lines = JOURNAL_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-    new_norm = _norm(text)
+    lines = STORE.read_lines(jp)
+    new_norm = norm(text)
     if not new_norm:
         return None
 
@@ -125,9 +79,9 @@ def _merge_into_today(text: str, tags: list[str]) -> str | None:
             e = json.loads(lines[i])
         except json.JSONDecodeError:
             continue
-        if _day_of(e.get("ts", "")) != today:
+        if _index.day_of(e.get("ts", "")) != today:
             break
-        old_norm = _norm(str(e.get("text", "")))
+        old_norm = norm(str(e.get("text", "")))
         if not old_norm:
             continue
         if new_norm in old_norm:
@@ -141,47 +95,70 @@ def _merge_into_today(text: str, tags: list[str]) -> str | None:
         return None
 
     old_text = str(best_entry.get("text", ""))
-    if new_norm not in _norm(old_text):
+    if new_norm not in norm(old_text):
         best_entry["text"] = f"{old_text}；{text}"
     best_entry["tags"] = sorted({*(str(t) for t in (best_entry.get("tags") or [])), *tags})
     lines[best_i] = json.dumps(best_entry, ensure_ascii=False)
 
-    bak = _backup(JOURNAL_FILE)
-    tmp = JOURNAL_FILE.with_name(JOURNAL_FILE.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, JOURNAL_FILE)
+    bak = STORE.write_lines(jp, lines, newline="\n")
     return (
         f"已合并进今天的第 {best_i + 1} 行（相似度 {best_ratio:.0%}，未新增条目），"
         f"当前共 {len(lines)} 条" + (f"，备份：{bak}" if bak else "")
     )
 
 
-def _archive_files() -> list[Path]:
-    """记忆目录里的归档文件（`*.archive.md`，按名字排序）。
+# ── 追写记忆后，延迟重画脑图（失败静默）─────────────────────
 
-    归档 = 从 FACT.md 搬出去的旧段落：不进每次会话的固定注入，但仍旧可读、可搜。
+_BRAIN_TIMER: "threading.Timer | None" = None
+_BRAIN_LOCK = threading.Lock()
+
+
+def _schedule_brain_rebuild(delay: float = 8.0) -> None:
+    """追写记忆后，延迟一小会儿把脑图和星图重画一遍。
+
+    8 秒内连续追加只重画一次（定时器重排），跑在守护线程里，不拖慢 append；
+    生成失败静默吞掉——图是附属品，不能连累记忆写入。
     """
-    if not MEMORY_DIR.exists():
-        return []
-    return sorted(MEMORY_DIR.glob("*.archive.md"))
+    global _BRAIN_TIMER
+
+    def _run() -> None:
+        try:
+            from . import brain as _brain
+            from . import starmap as _starmap
+
+            for mod in (_brain, _starmap):
+                mod.set_memory_dir(MEMORY_DIR)
+                with contextlib.redirect_stdout(_io.StringIO()):
+                    mod.main([])
+        except Exception:
+            pass
+
+    with _BRAIN_LOCK:
+        if _BRAIN_TIMER is not None:
+            _BRAIN_TIMER.cancel()
+        _BRAIN_TIMER = threading.Timer(delay, _run)
+        _BRAIN_TIMER.daemon = True
+        _BRAIN_TIMER.start()
 
 
 # ─────────────────────────── 工具 ───────────────────────────
 
 @mcp.tool(description=(
-    "读取记忆文件。filename 默认 FACT.md；可传 FACT.detail.md（资料层）/ SOUL.md / USER.md / JOURNAL.jsonl / FACT.archive.md（归档）。"
+    "读取记忆文件。filename 默认 FACT.md；可传 FACT.detail.md（资料层）/ SOUL.md / USER.md / "
+    "JOURNAL.jsonl / FACT.archive.md（归档）/ notes/<文件名>.md（手写笔记）。"
     "三种取法（按优先级）：tail>0 只返回最后 tail 行；offset>0 或 limit>0 按行号读一段"
     "（offset 从 1 起，limit 最多几行；配合 memory_search 给的行号读归档最省 token）；"
     "都不给就整份返回。"
 ))
 def memory_read(filename: str = "FACT.md", tail: int = 0, offset: int = 0, limit: int = 0) -> str:
-    name = Path(filename).name
-    if name not in READABLE:
-        return f"拒绝：只能读 {sorted(READABLE)}，收到的是 {filename!r}"
-    path = MEMORY_DIR / name
+    try:
+        path = STORE.path(filename)
+    except PathError as exc:
+        return str(exc)
     if not path.exists():
         return f"文件不存在：{path}"
-    text = path.read_text(encoding="utf-8", errors="replace")
+    name = str(filename).strip().replace("\\", "/")
+    text = STORE.read_text(path)
     lines = text.splitlines()
     total = len(lines)
     if tail > 0:
@@ -201,14 +178,15 @@ def memory_read(filename: str = "FACT.md", tail: int = 0, offset: int = 0, limit
     "若新内容不足 1KB 且旧内容的三倍以上，则拒绝（防写坏）。"
 ))
 def memory_update(content: str) -> str:
-    old = FACT_FILE.read_text(encoding="utf-8") if FACT_FILE.exists() else ""
-    if len(content.encode("utf-8")) < MIN_FACT_BYTES and len(old.encode("utf-8")) > MIN_FACT_BYTES * SHRINK_RATIO:
-        return (f"拒绝写入：新内容太小（{len(content.encode('utf-8'))} 字节），"
-                f"旧内容有 {len(old.encode('utf-8'))} 字节，疑似写坏/截断。"
+    fact = STORE.fact()
+    old = STORE.read_text(fact) if fact.exists() else ""
+    new_b, old_b = len(content.encode("utf-8")), len(old.encode("utf-8"))
+    if new_b < MIN_FACT_BYTES and old_b > MIN_FACT_BYTES * SHRINK_RATIO:
+        return (f"拒绝写入：新内容太小（{new_b} 字节），"
+                f"旧内容有 {old_b} 字节，疑似写坏/截断。"
                 f"确实要整篇覆盖，请直接编辑文件（写入前记得先备份）。")
-    bak = _backup(FACT_FILE)
-    FACT_FILE.write_text(content, encoding="utf-8")
-    return f"已写入 FACT.md（{len(content.encode('utf-8'))} 字节）" + (f"，备份：{bak}" if bak else "")
+    bak = STORE.write_text(fact, content)
+    return f"已写入 FACT.md（{new_b} 字节）" + (f"，备份：{bak}" if bak else "")
 
 
 @mcp.tool(description=(
@@ -221,24 +199,26 @@ def memory_append(text: str, tags: list[str] | None = None, merge: bool = True) 
     if not text:
         return "拒绝：text 不能为空"
     tags = [str(t) for t in (tags or [])]
-    if merge and JOURNAL_FILE.exists():
+    if merge and STORE.journal().exists():
         merged = _merge_into_today(text, tags)
         if merged:
+            _schedule_brain_rebuild()
             return merged
     entry = {"ts": _now(), "tags": tags, "text": text}
-    with JOURNAL_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    with JOURNAL_FILE.open(encoding="utf-8", errors="replace") as f:
-        n = sum(1 for _ in f)
+    jp = STORE.journal()
+    STORE.append_line(jp, json.dumps(entry, ensure_ascii=False))
+    n = sum(1 for _ in STORE.read_lines(jp))
+    _schedule_brain_rebuild()
     return f"已追加到 JOURNAL（当前共 {n} 条）"
 
 
 @mcp.tool(description=(
-    "在记忆里检索。默认同时搜 JOURNAL 事件、归档文件（FACT.archive.md）和 FACT 资料层（FACT.detail.md）——"
-    "归档是从 FACT 搬走的旧段落，不占固定注入，靠这里找回。"
+    "在记忆里检索。默认同时搜 JOURNAL 事件、归档事件（JOURNAL.archive.jsonl）、"
+    "归档文件（*.archive.md）、FACT 资料层（FACT.detail.md）和手写笔记（notes/*.md）。"
     "query 为空时只按 tag / 日期过滤 JOURNAL（= 列出某段时间的事）。"
     "tag 可写多个（逗号分隔），命中任一即可；after / before 用 YYYY-MM-DD（本地日期，含当天）。"
-    "返回最近 limit 条事件（带时间戳与 tags）和命中的归档行。大小写不敏感的普通子串匹配，不是语义检索。"
+    "include_archive=False 只搜主 JOURNAL（不搜归档事件与归档文件）。"
+    "返回最近 limit 条事件（带时间戳与 tags）和命中行。大小写不敏感的普通子串匹配，不是语义检索。"
 ))
 def memory_search(
     query: str = "",
@@ -247,130 +227,11 @@ def memory_search(
     after: str = "",
     before: str = "",
     include_archive: bool = True,
+    include_notes: bool = True,
 ) -> str:
-    q = (query or "").strip().lower()
-    want_tags = [t.strip().lower() for t in (tag or "").split(",") if t.strip()]
-    d_after, d_before = _parse_day(after), _parse_day(before)
-
-    hits: list[tuple[str, str, list[str]]] = []
-    if JOURNAL_FILE.exists():
-        for line in JOURNAL_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                if q and q in line.lower():
-                    hits.append(("", line, []))
-                continue
-            body = str(e.get("text", ""))
-            etags = [str(t) for t in (e.get("tags") or [])]
-            if q and q not in body.lower() and q not in line.lower():
-                continue
-            if want_tags and not any(t in {x.lower() for x in etags} for t in want_tags):
-                continue
-            if d_after or d_before:
-                d = _day_of(e.get("ts", ""))
-                if d is None or (d_after and d < d_after) or (d_before and d > d_before):
-                    continue
-            hits.append((str(e.get("ts", "")), body, etags))
-
-    hits = hits[-limit:]  # 取最近的
-
-    # 归档事件（JOURNAL.archive.jsonl）：JSON 感知地筛，跟 JOURNAL 同一套 query/tag/日期规则
-    arch_events: list[tuple[str, str, list[str]]] = []
-    if JOURNAL_ARCHIVE_FILE.exists():
-        try:
-            arch_lines = JOURNAL_ARCHIVE_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            arch_lines = []
-        for line in arch_lines:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                if q and q in line.lower():
-                    arch_events.append(("", line, []))
-                continue
-            body = str(e.get("text", ""))
-            etags = [str(t) for t in (e.get("tags") or [])]
-            if q and q not in body.lower():
-                continue
-            if want_tags and not any(t in {x.lower() for x in etags} for t in want_tags):
-                continue
-            if d_after or d_before:
-                d = _day_of(e.get("ts", ""))
-                if d is None or (d_after and d < d_after) or (d_before and d > d_before):
-                    continue
-            arch_events.append((str(e.get("ts", "")), body, etags))
-    arch_events = arch_events[-limit:]
-
-    # 归档文件（*.archive.md）：按行子串匹配（默认开，避免"图省事只搜 JOURNAL"导致归档变成黑洞）
-    arch_hits: list[tuple[str, int, str]] = []
-    if q and include_archive:
-        for f in _archive_files():
-            try:
-                text = f.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            for i, line in enumerate(text.splitlines(), 1):
-                if q in line.lower():
-                    s = line.strip()
-                    if len(s) > 300:
-                        s = s[:300] + "…"
-                    arch_hits.append((f.name, i, s))
-
-    # FACT 资料层（FACT.detail.md）：按节匹配，命中就给出节名 + 首条命中行
-    detail_hits: list[tuple[str, str]] = []
-    if q and DETAIL_FILE.exists():
-        try:
-            dtxt = DETAIL_FILE.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            dtxt = ""
-        for block in re.split(r"(?m)^## ", dtxt)[1:]:
-            title, _, body = block.partition("\n")
-            hay = block.lower()
-            if q not in hay:
-                continue
-            snippet = next((ln.strip() for ln in body.splitlines() if q in ln.lower()), "")
-            if len(snippet) > 240:
-                snippet = snippet[:240] + "…"
-            detail_hits.append((title.strip(), snippet))
-
-    if not hits and not arch_hits and not arch_events and not detail_hits:
-        bits = []
-        if q:
-            bits.append(f"含 {query!r}")
-        if want_tags:
-            bits.append("tags=" + ",".join(want_tags))
-        if d_after:
-            bits.append(f">={d_after}")
-        if d_before:
-            bits.append(f"<={d_before}")
-        return "没找到" + ("（" + " ".join(bits) + "）" if bits else "任何记录")
-
-    out: list[str] = []
-    if hits:
-        out.append(f"找到 {len(hits)} 条 JOURNAL 事件（最近 {len(hits)} 条）：")
-        for ts, body, etags in hits:
-            tail = f"　（tags: {', '.join(etags)}）" if etags else ""
-            out.append(f"[{ts}] {body}{tail}")
-    else:
-        out.append(f"JOURNAL 里没找到{'含 ' + repr(query) if q else '匹配记录'}（可能只在归档里，见下）")
-    if arch_events:
-        out.append(f"归档事件命中 {len(arch_events)} 条（JOURNAL.archive.jsonl，不进每次注入，按需 memory_read 读原文）：")
-        for ts, body, etags in arch_events:
-            tail = f"　（tags: {', '.join(etags)}）" if etags else ""
-            out.append(f"[{ts}]（归档） {body}{tail}")
-    if arch_hits:
-        out.append(f"归档文件命中 {len(arch_hits)} 行（不进每次注入，按需 memory_read 读原文）：")
-        for name, i, s in arch_hits[:limit]:
-            out.append(f"[{name}:{i}] {s}")
-    if detail_hits:
-        out.append(f"FACT 资料层命中 {len(detail_hits)} 节（FACT.detail.md，不进注入；memory_read(\"FACT.detail.md\") 读全文）：")
-        for title, snippet in detail_hits[:limit]:
-            out.append(f"[资料层·{title}] {snippet}")
-    return "\n".join(out)
+    res = _index.search(STORE, query=query, limit=limit, tag=tag, after=after, before=before,
+                        include_archive=include_archive, include_notes=include_notes)
+    return _index.render_search(res, limit=limit, tag=tag, after=after, before=before)
 
 
 @mcp.tool(description=(
@@ -379,47 +240,46 @@ def memory_search(
     "搬之前两个文件都先备份。"
 ))
 def memory_archive_journal(keep: int = JOURNAL_LIMIT) -> str:
-    if not JOURNAL_FILE.exists():
+    jp, ap = STORE.journal(), STORE.journal_archive()
+    if not jp.exists():
         return "JOURNAL.jsonl 不存在，没东西可归档"
     keep = max(JOURNAL_KEEP_MIN, int(keep or JOURNAL_LIMIT))
-    lines = [ln for ln in JOURNAL_FILE.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    lines = [ln for ln in STORE.read_lines(jp) if ln.strip()]
     if len(lines) <= keep:
         return f"不用归档：JOURNAL 现有 {len(lines)} 条，未超过上限 {keep} 条"
 
     old, keep_lines = lines[:-keep], lines[-keep:]
-    bak_j = _backup(JOURNAL_FILE)
-    bak_a = _backup(JOURNAL_ARCHIVE_FILE)
+    bak_j = STORE.backup(jp)
+    bak_a = STORE.backup(ap)
 
     seen: set[tuple[str, str]] = set()
-    if JOURNAL_ARCHIVE_FILE.exists():
-        for ln in JOURNAL_ARCHIVE_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+    if ap.exists():
+        for ln in STORE.read_lines(ap):
             try:
                 e = json.loads(ln)
                 seen.add((str(e.get("ts", "")), str(e.get("text", ""))[:80]))
             except json.JSONDecodeError:
                 seen.add(("", ln.strip()[:80]))
 
-    moved = 0
-    with JOURNAL_ARCHIVE_FILE.open("a", encoding="utf-8") as fa:
-        for ln in old:
-            try:
-                e = json.loads(ln)
-                key = (str(e.get("ts", "")), str(e.get("text", ""))[:80])
-            except json.JSONDecodeError:
-                key = ("", ln.strip()[:80])
-            if key in seen:
-                continue
-            seen.add(key)
-            fa.write(ln + "\n")
-            moved += 1
+    new_lines: list[str] = []
+    for ln in old:
+        try:
+            e = json.loads(ln)
+            key = (str(e.get("ts", "")), str(e.get("text", ""))[:80])
+        except json.JSONDecodeError:
+            key = ("", ln.strip()[:80])
+        if key in seen:
+            continue
+        seen.add(key)
+        new_lines.append(ln)
+    # 追加到归档文件（带换行保护）
+    STORE.append_lines(ap, new_lines)
+    # 主 JOURNAL 原子重写
+    STORE.write_lines(jp, keep_lines, backup=False, newline="\n")
 
-    tmp = JOURNAL_FILE.with_name(JOURNAL_FILE.name + ".tmp")
-    tmp.write_text("\n".join(keep_lines) + "\n", encoding="utf-8")
-    os.replace(tmp, JOURNAL_FILE)
-
-    arch_size = _fmt_size(JOURNAL_ARCHIVE_FILE.stat().st_size) if JOURNAL_ARCHIVE_FILE.exists() else "0 B"
+    arch_size = fmt_size(ap.stat().st_size) if ap.exists() else "0 B"
     baks = "、".join(x for x in (bak_j, bak_a) if x)
-    return (f"已归档 {moved} 条（从最老的 {len(old)} 条里搬），JOURNAL 现在 {len(keep_lines)} 条；"
+    return (f"已归档 {len(new_lines)} 条（从最老的 {len(old)} 条里搬），JOURNAL 现在 {len(keep_lines)} 条；"
             f"归档文件：{arch_size}" + (f"；备份：{baks}" if baks else ""))
 
 
@@ -437,20 +297,21 @@ def memory_stats() -> str:
     today = now.date()
     out = [f"记忆目录：{MEMORY_DIR}"]
     hints: list[str] = []
+    ap = STORE.journal_archive()
 
-    names = ["FACT.md", "USER.md", "SOUL.md", "JOURNAL.jsonl"]
-    if JOURNAL_ARCHIVE_FILE.exists():
-        names.append(JOURNAL_ARCHIVE_FILE.name)
-    names += [p.name for p in _archive_files()]
+    names = ["FACT.md", "FACT.detail.md", "USER.md", "SOUL.md", "JOURNAL.jsonl"]
+    if ap.exists():
+        names.append(ap.name)
+    names += [p.name for p in STORE.archive_files()]
     for name in names:
         path = MEMORY_DIR / name
         if not path.exists():
             out.append(f"{name}：不存在")
             continue
         size = path.stat().st_size
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = STORE.read_text(path)
 
-        if name in ("JOURNAL.jsonl", JOURNAL_ARCHIVE_FILE.name):
+        if name in ("JOURNAL.jsonl", ap.name):
             lines = text.splitlines()
             first_ts = last_ts = "?"
             today_n = 0
@@ -472,7 +333,7 @@ def memory_stats() -> str:
                 if local_day == today:
                     today_n += 1
             out.append(
-                f"{name}：{_fmt_size(size)}，{len(lines)} 条，"
+                f"{name}：{fmt_size(size)}，{len(lines)} 条，"
                 f"今日新增 {today_n} 条，{first_ts[:10]} → {last_ts[:10]}"
             )
             if name == "JOURNAL.jsonl":
@@ -484,19 +345,25 @@ def memory_stats() -> str:
                 elif len(lines) > JOURNAL_LIMIT * 0.9:
                     hints.append(f"JOURNAL 已到 {len(lines)} 条，接近上限 {JOURNAL_LIMIT} 条")
         else:
-            lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+            n_lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
             mtime = datetime.fromtimestamp(path.stat().st_mtime)
             out.append(
-                f"{name}：{_fmt_size(size)}，{lines} 行，"
+                f"{name}：{fmt_size(size)}，{n_lines} 行，"
                 f"改于 {mtime:%Y-%m-%d %H:%M}（{(now - mtime).days} 天前）"
             )
             if name == "FACT.md" and size > 60 * 1024:
-                hints.append(f"FACT 已到 {_fmt_size(size)}（新会话要整份注入），可考虑归档旧段落")
+                hints.append(f"FACT 已到 {fmt_size(size)}（新会话要整份注入），可考虑归档旧段落")
+
+    notes = STORE.note_files()
+    if notes:
+        total_n = sum(p.stat().st_size for p in notes)
+        latest = max(notes, key=lambda p: p.stat().st_mtime)
+        out.append(f"notes/：{len(notes)} 篇，共 {fmt_size(total_n)}，最新 {latest.name}")
 
     baks = [p for p in MEMORY_DIR.iterdir() if p.is_file() and ".bak" in p.name]
     if baks:
         total = sum(p.stat().st_size for p in baks)
-        out.append(f"备份文件：{len(baks)} 个，共 {_fmt_size(total)}")
+        out.append(f"备份文件：{len(baks)} 个，共 {fmt_size(total)}")
 
     if hints:
         out.append("提示：" + "；".join(hints))
@@ -513,9 +380,6 @@ def memory_stats() -> str:
     "默认写到 <MEMORY_DIR>/记忆脑图.html（star 为 记忆地图.html）。"
 ))
 def memory_brain(style: str = "neuron") -> str:
-    import contextlib
-    import io as _io
-
     from . import brain as _brain
     from . import starmap as _starmap
 
@@ -531,8 +395,17 @@ def memory_brain(style: str = "neuron") -> str:
     if out is None:
         out = MEMORY_DIR / ("记忆地图.html" if mod is _starmap else "记忆脑图.html")
     tail = "\n".join(buf.getvalue().strip().splitlines()[-3:])
-    size = _fmt_size(out.stat().st_size) if out.exists() else "?"
+    size = fmt_size(out.stat().st_size) if out.exists() else "?"
     return f"{label}已生成：{out}（{size}）\n{tail}"
+
+
+@mcp.tool(description=(
+    "记忆摘要（开场 / 上下文被压缩后回顾用）：一页给出 FACT.md 的小节目录（带行号）、"
+    "最近 N 条 JOURNAL 事件、notes/ 里的手写笔记列表。只读，约几百 token。"
+    "拿到行号后用 memory_read(filename=\"FACT.md\", offset=行号, limit=行数) 读详情。"
+))
+def memory_digest(recent: int = 10) -> str:
+    return _index.digest(STORE, recent=recent)
 
 
 def main() -> None:
