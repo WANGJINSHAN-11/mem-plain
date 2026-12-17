@@ -17,6 +17,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import date
 
 from .store import MemoryStore, day_of, parse_day
@@ -101,6 +102,7 @@ def _make_snippet(text: str, terms: list[str], width: int = SNIPPET_WIDTH) -> st
     return s
 
 
+@lru_cache(maxsize=8192)
 def _recency_bonus(day: str | None, today: date) -> float:
     if not day:
         return 0.0
@@ -115,12 +117,16 @@ def _recency_bonus(day: str | None, today: date) -> float:
 
 def _score(q: str, terms: list[str], haystack: str, *, day: str | None,
            tags: list[str], today: date, fb_weight: float = 0.0,
-           extra: float = 0.0) -> float | None:
-    """返回相关度分数；不匹配返回 None。q 为空时返回 0（纯过滤）。"""
+           extra: float = 0.0, haystack_low: str | None = None,
+           tag_l: set[str] | list[str] | None = None) -> float | None:
+    """返回相关度分数；不匹配返回 None。q 为空时返回 0（纯过滤）。
+
+    haystack_low / tag_l 是预热的全部小写副本（事件缓存里带，省掉每次 lower）。
+    """
     if not q:
         return 0.0
-    hs = haystack.lower()
-    phrase = q.lower()
+    hs = haystack_low if haystack_low is not None else haystack.lower()
+    phrase = q  # 调用方一律传 ql（已小写）
     if phrase in hs:
         cnt = hs.count(phrase)
         base = 10.0 + min(5.0, (cnt - 1) * 1.0)
@@ -130,7 +136,8 @@ def _score(q: str, terms: list[str], haystack: str, *, day: str | None,
             return None
         base = 6.0 * hits / len(terms)
     score = base + _recency_bonus(day, today)
-    tag_l = {str(t).lower() for t in tags}
+    if tag_l is None:
+        tag_l = {str(t).lower() for t in tags}
     term_hits = sum(1 for t in terms if any(t in tg for tg in tag_l))
     if term_hits:
         score += min(3.0, 1.5 * term_hits)
@@ -183,22 +190,29 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
             continue
         if not _tag_ok(e["tags"], want_tags):
             continue
-        haystack = e["text"] + " " + " ".join(e["tags"])
+        low = e.get("low")
+        haystack = "" if low is not None else e["text"] + " " + " ".join(e["tags"])
         sc = _score(q, terms, haystack, day=e["day"], tags=e["tags"], today=today,
-                    fb_weight=fb_weights.get(e["id"], 0.0))
+                    fb_weight=fb_weights.get(e["id"], 0.0),
+                    haystack_low=low, tag_l=e.get("tagl"))
         if sc is None:
             continue
         hits.append(EventHit(
             ts=e["ts"], text=e["text"], tags=e["tags"], line=e["line"], id=e["id"],
-            score=sc, snippet=_make_snippet(e["text"], terms),
+            score=sc, snippet="",
         ))
     # 打分排序：有 query 按相关度（同分旧的在后、新的在前），没有 query 保持时间顺序取最近
     hits.sort(key=lambda h: (h.score, h.ts), reverse=True)
     if q:
-        return hits[:limit]
-    # 空查询：按时间（文件/行序）取最后 limit 条
-    hits.sort(key=lambda h: h.ts)
-    return hits[-limit:]
+        hits = hits[:limit]
+    else:
+        # 空查询：按时间（文件/行序）取最后 limit 条
+        hits.sort(key=lambda h: h.ts)
+        hits = hits[-limit:]
+    # 片段只给最终入选的几条做（不必给全部候选做）
+    for h in hits:
+        h.snippet = _make_snippet(h.text, terms)
+    return hits
 
 
 # ── 检索入口 ──────────────────────────────────────────────

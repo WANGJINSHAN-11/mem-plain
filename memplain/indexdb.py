@@ -148,7 +148,7 @@ _INDEXES_GUARD = threading.Lock()
 
 def get_index(store: MemoryStore) -> "MemoryIndex":
     """按记忆目录拿一个进程内复用的索引对象。"""
-    key = str(store.root.resolve())
+    key = str(store.root)
     with _INDEXES_GUARD:
         idx = _INDEXES.get(key)
         if idx is None:
@@ -165,6 +165,8 @@ class MemoryIndex:
         self.dir = store.root / ".index"
         self.path = self.dir / "memory.db"
         self.lock = threading.RLock()
+        self._cache: dict[tuple, object] = {}
+        self._sources_snapshot: tuple | None = None
         self.dir.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -289,6 +291,11 @@ class MemoryIndex:
                 changed = True
             if changed:
                 self.db.commit()
+            snap = tuple(self.db.execute(
+                "SELECT path, mtime_ns, size FROM sources ORDER BY path").fetchall())
+            if changed or snap != self._sources_snapshot:
+                self._cache.clear()
+                self._sources_snapshot = snap
             return changed
 
     def _delete_file(self, rel: str) -> None:
@@ -322,7 +329,11 @@ class MemoryIndex:
     # ── 查询 ──────────────────────────────────────────────
 
     def all_events(self, include_archive: bool = True) -> list[dict]:
+        key = ("events", bool(include_archive))
         with self.lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
             if include_archive:
                 cur = self.db.execute(
                     "SELECT * FROM events ORDER BY file, line")
@@ -330,31 +341,49 @@ class MemoryIndex:
                 cur = self.db.execute(
                     "SELECT * FROM events WHERE kind = 'journal' ORDER BY file, line")
             rows = cur.fetchall()
-        out = []
-        for r in rows:
-            try:
-                tags = json.loads(r["tags"])
-            except (json.JSONDecodeError, TypeError):
-                tags = []
-            out.append({
-                "file": r["file"], "line": r["line"], "kind": r["kind"],
-                "ts": r["ts"], "day": r["day"], "tags": tags,
-                "text": r["text"], "id": r["entry_id"],
-            })
-        return out
+            out = []
+            for r in rows:
+                try:
+                    tags = json.loads(r["tags"])
+                except (json.JSONDecodeError, TypeError):
+                    tags = []
+                tags = [str(t) for t in tags]
+                text = r["text"]
+                out.append({
+                    "file": r["file"], "line": r["line"], "kind": r["kind"],
+                    "ts": r["ts"], "day": r["day"], "tags": tags,
+                    "text": text, "id": r["entry_id"],
+                    # 预热好的小写副本，打分时不再每次 lower()
+                    "low": (text + " " + " ".join(tags)).lower(),
+                    "tagl": [t.lower() for t in tags],
+                })
+            self._cache[key] = out
+            return out
 
     def all_lines(self, kind: str) -> list[dict]:
+        key = ("lines", kind)
         with self.lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
             rows = self.db.execute(
                 "SELECT * FROM lines WHERE kind = ? ORDER BY file, line", (kind,)).fetchall()
-        return [{"file": r["file"], "line": r["line"], "kind": r["kind"],
-                 "text": r["text"], "id": r["entry_id"]} for r in rows]
+            out = [{"file": r["file"], "line": r["line"], "kind": r["kind"],
+                    "text": r["text"], "id": r["entry_id"]} for r in rows]
+            self._cache[key] = out
+            return out
 
     def all_sections(self) -> list[dict]:
+        key = ("sections",)
         with self.lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
             rows = self.db.execute("SELECT * FROM sections ORDER BY file, line").fetchall()
-        return [{"file": r["file"], "line": r["line"], "kind": r["kind"],
-                 "title": r["title"], "body": r["body"], "id": r["entry_id"]} for r in rows]
+            out = [{"file": r["file"], "line": r["line"], "kind": r["kind"],
+                    "title": r["title"], "body": r["body"], "id": r["entry_id"]} for r in rows]
+            self._cache[key] = out
+            return out
 
     def count_journal(self) -> int:
         with self.lock:
