@@ -9,6 +9,8 @@
   <img alt="MCP" src="https://img.shields.io/badge/MCP-2.x-purple">
 </p>
 
+[![Glama score](https://glama.ai/mcp/servers/WANGJINSHAN-11/mem-plain/badges/score.svg)](https://glama.ai/mcp/servers/WANGJINSHAN-11/mem-plain)
+
 ---
 
 ## 安装
