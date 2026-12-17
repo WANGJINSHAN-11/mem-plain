@@ -173,9 +173,9 @@ python -m venv .venv
 
 | 工具 | 作用 |
 |---|---|
-| `memory_read(filename="FACT.md", tail=0, offset=0, limit=0)` | 读记忆文件；`tail=N` 读末尾 N 行；`offset`/`limit` 按行号读一段（读归档时最省 token）。可读 `FACT.md` / `FACT.detail.md` / `FACT.archive.md` / `JOURNAL.jsonl` / `JOURNAL.archive.jsonl` / `SOUL.md` / `USER.md` / `notes/<名称>.md` |
+| `memory_read(filename="FACT.md", tail=0, offset=0, limit=0)` | 读记忆文件；`tail=N` 读末尾 N 行（JOURNAL 最新在前，返回**最新 N 条**）；`offset`/`limit` 按行号读一段（读归档时最省 token）。可读 `FACT.md` / `FACT.detail.md` / `FACT.archive.md` / `JOURNAL.jsonl` / `JOURNAL.archive.jsonl` / `SOUL.md` / `USER.md` / `notes/<名称>.md` |
 | `memory_update(content)` | 整篇覆盖 `FACT.md`；**写入前自动备份** + **缩水保护** |
-| `memory_append(text, tags=[], merge=True)` | 往 `JOURNAL.jsonl` 追加一条事件；**默认「巩固」**：与今天某条相似度 ≥90% 就并进那条，不新增 |
+| `memory_append(text, tags=[], merge=True)` | 往 `JOURNAL.jsonl` **最前面**写入一条事件（最新在前）；**默认「巩固」**：与今天某条相似度 ≥90% 就并进那条，不新增 |
 | `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True, include_notes=True, full=False)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层** + `notes/*.md`；有 query 时**按相关度排序**（整句命中/多词覆盖 × 复现次数 + 轻度新近度 + tag + 取用反馈），默认每条只给**命中片段**（`full=True` 给整条原文）；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）与 `include_archive=False`。每条命中带 `[id: …]` 可回调反馈 |
 | `memory_recall(query="", limit=5, budget_chars=1800)` | **一步取回**：最相关的几条记忆原文（带 ID），按字符预算截断——开场 / 回答历史问题前先回忆用；要过滤、分页、片段就换 `memory_search` |
 | `memory_archive_journal(keep=600)` | **条数归档**：把 `JOURNAL.jsonl` 最老的条目搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）；搬之前两个文件都先备份，按 `(ts, text[:80])` 去重，重复调用不会重复归档 |
@@ -238,6 +238,8 @@ python -m venv .venv
 **FACT 太大怎么办（归档）**：新会话往往得把 `FACT.md` 整篇读进来，所以它越短越好。用 `memory_stats()` 看体积，超过约 60 KB 就把「日期流水」这类旧段落**整节**剪到 `FACT.archive.md`（原文不动，FACT 原位留一行指针），并且**先备份**。归档文件不参与固定注入，但 `memory_read` 能读、`memory_search` 默认会搜——**归档 = 搬家，不是丢弃**。
 
 同理，同一个方向的东西越攒越多、每次都要翻 FACT 才找得到时，就单独开一个 `FACT.detail.md` 放进**资料层**：里面按 `## 小节名` 分节，只在需要时 `memory_read("FACT.detail.md")` 或让 `memory_search` 命中节名。FACT 只留"我该怎么跟你说话"，查得到的事实和清单全搬进 detail。
+
+**JOURNAL 顺序约定**：`JOURNAL.jsonl` 与 `JOURNAL.archive.jsonl` 都是**最新在前**（新事件插到最前，旧的在末尾；归档把更老的一批留在归档文件末尾）。
 
 **JOURNAL 条数怎么办（归档事件）**：JOURNAL 的瓶颈不是文件大小（搜 450 KB 只要 6 ms），而是**每轮会话都要注入的索引**——一条约 120 字符 ≈ 75 token，600 条就是 4 万多 token。所以按条数管：`memory_stats()` 到 600 条的 90% 会提醒，调一次 `memory_archive_journal()` 把最老的搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）。搬是**复制到归档再删主文件**，两个文件都先备份，按 `(ts, text[:80])` 去重；归档条目 `memory_search` 照样搜得到，并标注「（归档）」。
 

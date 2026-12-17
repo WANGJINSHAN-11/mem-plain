@@ -5,7 +5,8 @@
 所有对记忆目录的读写都从这一层过：
 - 路径集中管理（FACT / JOURNAL / 归档 / notes/*.md），读路径有白名单
 - 写入先备份、再原子替换（tmp + os.replace + fsync），写一半断电也不会留半个文件
-- 追加 JSONL 时保证上一行有换行——防「两条 JSON 粘在一行」那种损坏
+- 追加 JSONL 时保证上一行有换行——防「两条 JSON 粘在一行」那种损坏；
+- JOURNAL 约定**最新在前**：新事件用 prepend_lines 插到最前
 - 时间 / 日期的解析统一在这里（旧格式 Z 结尾和带 +08:00 偏移都能读）
 
 这一层不碰 MCP、不碰输出格式；server.py 和 index.py 都只调它。
@@ -251,6 +252,19 @@ class MemoryStore:
 
     def append_line(self, path: Path, line: str) -> None:
         self.append_lines(path, [line])
+
+    def prepend_lines(self, path: Path, lines: list[str]) -> None:
+        """原子把若干行插到文件最前面（JOURNAL 约定最新在前）。"""
+        lines = [str(ln).rstrip("\r\n") for ln in lines if str(ln).strip()]
+        if not lines:
+            return
+        with self.locked():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            old = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            self._atomic_write(path, "\n".join(lines) + "\n" + old, newline="\n")
+
+    def prepend_line(self, path: Path, line: str) -> None:
+        self.prepend_lines(path, [line])
 
 
 # 小工具：归一化（巩固相似度用）

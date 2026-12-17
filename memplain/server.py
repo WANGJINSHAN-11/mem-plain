@@ -64,7 +64,7 @@ def _now() -> str:
 def _merge_into_today(text: str, tags: list[str]) -> str | None:
     """返回提示文案；没有可合并的条目返回 None。
 
-    只回看最近 500 行、碰到更早的日期就停 —— 巩固的是“同一天里反复出现的事”。
+    只回看最前 500 行（JOURNAL 最新在前）、碰到更早的日期就停 —— 巩固的是“同一天里反复出现的事”。
     """
     jp = STORE.journal()
     if not jp.exists():
@@ -76,7 +76,7 @@ def _merge_into_today(text: str, tags: list[str]) -> str | None:
         return None
 
     best_i, best_ratio, best_entry = -1, 0.0, None
-    for i in range(len(lines) - 1, max(-1, len(lines) - 500), -1):
+    for i in range(0, min(len(lines), 500)):
         try:
             e = json.loads(lines[i])
         except json.JSONDecodeError:
@@ -148,7 +148,7 @@ def _schedule_brain_rebuild(delay: float = 8.0) -> None:
 @mcp.tool(description=(
     "读取记忆文件。filename 默认 FACT.md；可传 FACT.detail.md（资料层）/ SOUL.md / USER.md / "
     "JOURNAL.jsonl / FACT.archive.md（归档）/ notes/<文件名>.md（手写笔记）。"
-    "三种取法（按优先级）：tail>0 只返回最后 tail 行；offset>0 或 limit>0 按行号读一段"
+    "三种取法（按优先级）：tail>0 只返回最后 tail 行（JOURNAL 最新在前，返回最新 tail 条）；offset>0 或 limit>0 按行号读一段"
     "（offset 从 1 起，limit 最多几行；配合 memory_search 给的行号读归档最省 token）；"
     "都不给就整份返回。"
 ))
@@ -164,6 +164,9 @@ def memory_read(filename: str = "FACT.md", tail: int = 0, offset: int = 0, limit
     lines = text.splitlines()
     total = len(lines)
     if tail > 0:
+        if name in ("JOURNAL.jsonl", "JOURNAL.archive.jsonl"):
+            n = min(tail, total)
+            return f"[{name} 第 1–{n} 行（最新 {n} 条）/ 共 {total} 行]\n" + "\n".join(lines[:n])
         start = max(1, total - tail + 1)
         return f"[{name} 第 {start}–{total} 行 / 共 {total} 行]\n" + "\n".join(lines[-tail:])
     if offset > 0 or limit > 0:
@@ -193,7 +196,7 @@ def memory_update(content: str) -> str:
 
 
 @mcp.tool(description=(
-    "往 JOURNAL.jsonl 追加一条事件记录。tags 可选，是标签列表。"
+    "往 JOURNAL.jsonl 最前面写入一条事件记录（最新在前）。tags 可选，是标签列表。"
     "默认先做「巩固」：如果今天已有条目与新内容相似度 ≥90%（或新内容被旧条目包含），"
     "就不再新增，而是把新信息并进那条（保留原时间戳、tags 取并集）。merge=False 可强制新增。"
 ))
@@ -209,9 +212,9 @@ def memory_append(text: str, tags: list[str] | None = None, merge: bool = True) 
         if not merged:
             entry = {"ts": _now(), "tags": tags, "text": text}
             jp = STORE.journal()
-            STORE.append_line(jp, json.dumps(entry, ensure_ascii=False))
+            STORE.prepend_line(jp, json.dumps(entry, ensure_ascii=False))
             n = _index.journal_count(STORE)
-            merged = f"已追加到 JOURNAL（当前共 {n} 条）"
+            merged = f"已写入 JOURNAL 最前面（最新在前，当前共 {n} 条）"
     _schedule_brain_rebuild()
     return merged
 
@@ -271,7 +274,7 @@ def _archive_journal_locked(keep: int) -> str:
     if len(lines) <= keep:
         return f"不用归档：JOURNAL 现有 {len(lines)} 条，未超过上限 {keep} 条"
 
-    old, keep_lines = lines[:-keep], lines[-keep:]
+    old, keep_lines = lines[keep:], lines[:keep]
     bak_j = STORE.backup(jp)
     bak_a = STORE.backup(ap)
 
@@ -295,7 +298,7 @@ def _archive_journal_locked(keep: int) -> str:
             continue
         seen.add(key)
         new_lines.append(ln)
-    # 追加到归档文件（带换行保护）
+    # 追加到归档文件末尾（归档同样最新在前；这批更旧，落在末尾）
     STORE.append_lines(ap, new_lines)
     # 主 JOURNAL 原子重写
     STORE.write_lines(jp, keep_lines, backup=False, newline="\n")
@@ -338,6 +341,7 @@ def memory_stats() -> str:
             lines = text.splitlines()
             first_ts = last_ts = "?"
             today_n = 0
+            first_dt = last_dt = None
             for ln in lines:
                 try:
                     entry = json.loads(ln)
@@ -346,14 +350,15 @@ def memory_stats() -> str:
                 ts = str(entry.get("ts", ""))
                 if not ts:
                     continue
-                if first_ts == "?":
-                    first_ts = ts
-                last_ts = ts
                 try:
-                    local_day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().date()
+                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 except ValueError:
                     continue
-                if local_day == today:
+                if first_dt is None or dt < first_dt:
+                    first_dt, first_ts = dt, ts
+                if last_dt is None or dt > last_dt:
+                    last_dt, last_ts = dt, ts
+                if dt.astimezone().date() == today:
                     today_n += 1
             out.append(
                 f"{name}：{fmt_size(size)}，{len(lines)} 条，"

@@ -206,9 +206,9 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
     if q:
         hits = hits[:limit]
     else:
-        # 空查询：按时间（文件/行序）取最后 limit 条
-        hits.sort(key=lambda h: h.ts)
-        hits = hits[-limit:]
+        # 空查询：按时间倒序取最新 limit 条（JOURNAL 最新在前）
+        hits.sort(key=lambda h: h.ts, reverse=True)
+        hits = hits[:limit]
     # 片段只给最终入选的几条做（不必给全部候选做）
     for h in hits:
         h.snippet = _make_snippet(h.text, terms)
@@ -468,7 +468,7 @@ def digest(store: MemoryStore, recent: int = 10) -> str:
     idx = indexdb.get_index(store)
     idx.refresh()
     ev = [e for e in idx.all_events(include_archive=False) if e["kind"] == "journal"]
-    entries = ev[-recent:]
+    entries = ev[:recent]
     if entries:
         out.append("")
         out.append(f"【最近 {len(entries)} 条 JOURNAL】")

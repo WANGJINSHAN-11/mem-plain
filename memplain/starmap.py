@@ -110,7 +110,7 @@ def build_data():
                 day_index[key]["count"] += 1
 
     recent = []
-    for e in entries[-8:][::-1]:
+    for e in entries[:8]:
         dt = parse_iso(e.get("ts"))
         recent.append({
             "when": dt.strftime("%m-%d %H:%M") if dt else "?",

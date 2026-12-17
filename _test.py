@@ -92,6 +92,8 @@ try:
 
     # 6) 追加一条完全不同的（应正常新增）
     print("memory_append(新) ->", call(8, "memory_append", {"text": "另一条完全不同的事件：今天下雨", "tags": ["weather"]}))
+    jl_now = [json.loads(l) for l in (tmp / "JOURNAL.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert "今天下雨" in jl_now[0]["text"] and "自检事件" in jl_now[-1]["text"], "JOURNAL 应为最新在前"
 
     # 7) 关键词搜索
     print("memory_search(关键词) ->", call(9, "memory_search", {"query": "自检", "limit": 3}))
@@ -141,7 +143,7 @@ try:
     bulk = "".join(
         json.dumps({"ts": f"2026-11-{i:02d}T00:00:00.000Z", "tags": ["bulk"], "text": f"批量事件 {i}"},
                    ensure_ascii=False) + "\n"
-        for i in range(1, 13)
+        for i in range(12, 0, -1)
     )
     jf.write_text(jf.read_text(encoding="utf-8") + bulk, encoding="utf-8")
     total_before = len([l for l in jf.read_text(encoding="utf-8").splitlines() if l.strip()])

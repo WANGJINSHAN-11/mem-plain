@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.9.1 — 2026-12-17
+
+### JOURNAL 约定改为「最新在前」
+- `JOURNAL.jsonl` 与 `JOURNAL.archive.jsonl` 改成**最新条目在最前、旧的往后**（`memory_append` 用新增的 `store.prepend_lines` 原子插到最前面；归档把更老的那批留在文件末尾）。
+- `memory_read(tail=N)`：JOURNAL 的 `tail` 现在返回**最新 N 条**（`lines[:N]`），其他文件语义不变。
+- `memory_append` 的按天巩固扫描改从最前 500 行开始；`memory_stats` 的首末时间改为按 ts 取 min/max（不再依赖文件首尾行）；`memory_search` 空 query 取最新 limit 条；`memory_digest` 的最近条目取最前 N 条；`memory_brain` / `memory_map` 取最前 8 条。
+- 兼容性：旧版「最旧在前」的文件仍能被正确检索（搜索按相关度/时间戳），但新写入会出现在最前；建议整份反转一次（脚本 `sync_memory.py` 已按 ts **降序**写回）。
+
 ## v0.9.0 — 2026-12-17
 
 ### 为什么：v0.8.0 是「拆层」，这一版是「从地基重做」
