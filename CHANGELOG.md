@@ -1,6 +1,45 @@
 # 更新日志
 
-## 未发布
+## v0.9.0 — 2026-12-17
+
+### 为什么：v0.8.0 是「拆层」，这一版是「从地基重做」
+v0.8.0 把 store / index 拆开了，但每次搜索仍然整份重读 JSONL + 逐个段落扫描，写入也没防
+多进程同时改（DSH 与 Cherry 同时写会互相覆盖）。这一版做了四件事，工具名与返回语义保持兼容：
+
+### 新文件：`memplain/indexdb.py` —— 派生索引（SQLite）
+- `<记忆目录>/.index/memory.db` 是由纯文本文件**派生**出来的缓存，真源不变、文件可随时删掉重建。
+- `sources` 表记每个文件的 `(mtime_ns, size)`，只重解析**变过的**文件（增量刷新）。
+- 三类行：`events`（JOURNAL / JOURNAL.archive.jsonl）、`sections`（FACT.detail.md 按 `## ` 切节）、
+  `lines`（`*.archive.md` 与 `notes/*.md` 逐行）。所有行的 `entry_id` 都由内容指纹算出（确定性）。
+- `PRAGMA busy_timeout=15000` + WAL；`schema_version` 记在 `kv` 表，结构变更时自动删表重建。
+- `.index/`、`.memory.lock` 要写进记忆仓库的 `.gitignore`（不进 Gitee）。
+
+### `memplain/store.py` —— 跨进程写锁
+- 新增 `MemoryStore.locked()`：同线程可重入的 contextmanager（进程内 RLock + 跨进程文件锁，
+  Windows `msvcrt.locking` / POSIX `fcntl.flock`，锁文件 `.memory.lock`）。
+- `write_text` / `append_lines` 自动加锁；`memory_update`、`memory_append`、`memory_archive_journal`
+  包住整段「读-改-写」，不再有并发覆盖窗口。
+
+### `memplain/index.py` —— 检索走索引 + 相关度打分 + 片段
+- `search()` 的数据全部来自 `indexdb`，不再逐次重读文件；参数与旧版兼容，新增 `full=False`
+  （默认返回命中片段，`full=True` 才给整条原文）。
+- 有 query 时按相关度排序：整句命中 / 多词覆盖 × 复现次数 + 轻度新近度加权（180 天半衰）
+  + tag 命中加分 + `feedback.jsonl` 里 used/modified 加分；空 query 保持按时间取最近。
+- `memory_search` 结果每条仍带 `[id: v…]`；`validate_entry_ids` 改用索引的 `valid_ids()`。
+- `digest()` 的 JOURNAL 最近条目改从索引取；`notes/` 列表与 FACT 目录照旧。
+- `_merge_into_today` 仍保留原语义（同一线程内嵌套 `locked()` 可重入）；`append` 的条数计数
+  用 `journal_count()`（索引 COUNT）。
+
+### 新工具（第十个）：`memory_recall(query="", limit=5, budget_chars=1800)`
+- 一步取回最相关的几条记忆原文（带 ID），按字符预算截断 —— 开场 / 回答历史问题前先回忆用，
+  比 `memory_search` 省调用；要过滤、分页、片段就换 `memory_search`。
+
+### 测试与实测
+- `_test.py`：工具清单加 `memory_recall`；全部断言通过（含 feedback 校验、归档、notes、digest）。
+- 锁测试：4 个进程各 20 次「读-改-写」计数器，结果正好 80；同线程嵌套 `locked()` 正常。
+- 真实记忆目录实测（v0.9.0 索引）：第一次搜索 111 ms（建索引），第二次 14 ms；digest 12 ms。
+
+### 下面这段（原名「未发布」）是 v0.8.0 之后的取用反馈改动，一并随 0.9.0 发布
 
 ### 为什么
 搜索（`memory_search`）是知识工程的前三环：采集 → 组织 → 检索。缺的第四环是**取用反馈**——

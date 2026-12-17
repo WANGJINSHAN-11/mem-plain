@@ -10,10 +10,11 @@ memory-mcp —— 本地纯文本长期记忆 MCP 服务器
 传输方式：stdio（客户端启动本进程，通过标准输入输出收发 JSON-RPC）。
 依赖：mcp >= 2.3.0（用的是 McpServer 新接口，mcp 1.x 的 FastMCP 不兼容）。
 
-结构（v0.8.0 起）：
-  store.py  存储层（路径白名单、原子写、备份、追加换行保护）
-  index.py  检索层（JOURNAL / 归档 / 资料层 / notes 统一检索）+ digest 摘要
-  server.py 本文件：MCP 工具薄层，只做参数校验和输出拼接
+结构（v0.9.0 起）：
+  store.py   存储层（路径白名单、原子写、备份、追加换行保护、跨进程写锁）
+  indexdb.py 派生索引层（<记忆目录>/.index/memory.db，SQLite，增量刷新、可删可重建）
+  index.py   检索层（打分 / 片段 / 渲染 / digest 摘要）
+  server.py  本文件：MCP 工具薄层，只做参数校验和输出拼接
 
 ⚠️ 数据永远不离开本机 —— 本文件可以公开，记忆文件绝不上传。
 """
@@ -179,14 +180,15 @@ def memory_read(filename: str = "FACT.md", tail: int = 0, offset: int = 0, limit
     "若新内容不足 1KB 且旧内容的三倍以上，则拒绝（防写坏）。"
 ))
 def memory_update(content: str) -> str:
-    fact = STORE.fact()
-    old = STORE.read_text(fact) if fact.exists() else ""
-    new_b, old_b = len(content.encode("utf-8")), len(old.encode("utf-8"))
-    if new_b < MIN_FACT_BYTES and old_b > MIN_FACT_BYTES * SHRINK_RATIO:
-        return (f"拒绝写入：新内容太小（{new_b} 字节），"
-                f"旧内容有 {old_b} 字节，疑似写坏/截断。"
-                f"确实要整篇覆盖，请直接编辑文件（写入前记得先备份）。")
-    bak = STORE.write_text(fact, content)
+    with STORE.locked():
+        fact = STORE.fact()
+        old = STORE.read_text(fact) if fact.exists() else ""
+        new_b, old_b = len(content.encode("utf-8")), len(old.encode("utf-8"))
+        if new_b < MIN_FACT_BYTES and old_b > MIN_FACT_BYTES * SHRINK_RATIO:
+            return (f"拒绝写入：新内容太小（{new_b} 字节），"
+                    f"旧内容有 {old_b} 字节，疑似写坏/截断。"
+                    f"确实要整篇覆盖，请直接编辑文件（写入前记得先备份）。")
+        bak = STORE.write_text(fact, content)
     return f"已写入 FACT.md（{new_b} 字节）" + (f"，备份：{bak}" if bak else "")
 
 
@@ -200,17 +202,18 @@ def memory_append(text: str, tags: list[str] | None = None, merge: bool = True) 
     if not text:
         return "拒绝：text 不能为空"
     tags = [str(t) for t in (tags or [])]
-    if merge and STORE.journal().exists():
-        merged = _merge_into_today(text, tags)
-        if merged:
-            _schedule_brain_rebuild()
-            return merged
-    entry = {"ts": _now(), "tags": tags, "text": text}
-    jp = STORE.journal()
-    STORE.append_line(jp, json.dumps(entry, ensure_ascii=False))
-    n = sum(1 for _ in STORE.read_lines(jp))
+    with STORE.locked():
+        merged = None
+        if merge and STORE.journal().exists():
+            merged = _merge_into_today(text, tags)
+        if not merged:
+            entry = {"ts": _now(), "tags": tags, "text": text}
+            jp = STORE.journal()
+            STORE.append_line(jp, json.dumps(entry, ensure_ascii=False))
+            n = _index.journal_count(STORE)
+            merged = f"已追加到 JOURNAL（当前共 {n} 条）"
     _schedule_brain_rebuild()
-    return f"已追加到 JOURNAL（当前共 {n} 条）"
+    return merged
 
 
 @mcp.tool(description=(
@@ -219,8 +222,10 @@ def memory_append(text: str, tags: list[str] | None = None, merge: bool = True) 
     "query 为空时只按 tag / 日期过滤 JOURNAL（= 列出某段时间的事）。"
     "tag 可写多个（逗号分隔），命中任一即可；after / before 用 YYYY-MM-DD（本地日期，含当天）。"
     "include_archive=False 只搜主 JOURNAL（不搜归档事件与归档文件）。"
-    "返回最近 limit 条事件（带时间戳与 tags）和命中行；每条命中都带一个 [id: …] 标识"
-    "（内容或行号变了会自动失效），取用后可回调 memory_feedback 回报。"
+    "有 query 时按相关度排序（关键词命中 × 新近度 × tag × 取用反馈），默认每条只给命中片段；"
+    "full=True 给整条原文。query 为空时只按 tag / 日期过滤 JOURNAL（= 列出某段时间的事）。"
+    "tag 可写多个（逗号分隔），命中任一即可；after / before 用 YYYY-MM-DD（本地日期，含当天）。"
+    "每条命中都带一个 [id: …] 标识（内容或行号变了会自动失效），取用后可回调 memory_feedback 回报。"
     "大小写不敏感的普通子串匹配，不是语义检索。"
 ))
 def memory_search(
@@ -231,10 +236,20 @@ def memory_search(
     before: str = "",
     include_archive: bool = True,
     include_notes: bool = True,
+    full: bool = False,
 ) -> str:
     res = _index.search(STORE, query=query, limit=limit, tag=tag, after=after, before=before,
-                        include_archive=include_archive, include_notes=include_notes)
+                        include_archive=include_archive, include_notes=include_notes, full=full)
     return _index.render_search(res, limit=limit, tag=tag, after=after, before=before)
+
+
+@mcp.tool(description=(
+    "一步取回最相关的几条记忆（默认 5 条、约 1800 字符预算，给原文不给片段）。"
+    "适合开场或回答历史问题之前先回忆一下——比 memory_search 更省调用、更容易读。"
+    "要过滤/分页/片段就换成 memory_search。"
+))
+def memory_recall(query: str = "", limit: int = 5, budget_chars: int = 1800) -> str:
+    return _index.recall(STORE, query=query, limit=limit, budget_chars=budget_chars)
 
 
 @mcp.tool(description=(
@@ -243,6 +258,11 @@ def memory_search(
     "搬之前两个文件都先备份。"
 ))
 def memory_archive_journal(keep: int = JOURNAL_LIMIT) -> str:
+    with STORE.locked():
+        return _archive_journal_locked(keep)
+
+
+def _archive_journal_locked(keep: int) -> str:
     jp, ap = STORE.journal(), STORE.journal_archive()
     if not jp.exists():
         return "JOURNAL.jsonl 不存在，没东西可归档"

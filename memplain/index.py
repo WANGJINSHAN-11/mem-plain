@@ -1,71 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""memplain.index —— 检索与摘要层。
+"""memplain.index —— 检索、打分与渲染层。
 
-memory_search 的匹配逻辑以前在 server.py 里写了两遍（JOURNAL 一遍、归档事件一遍），
-这一层把它合到一套：主 JOURNAL、归档事件、*.archive.md、FACT.detail.md、notes/*.md
-都走同一组 query / tag / 日期规则。
+数据从 indexdb（SQLite 派生索引）里来，这一层负责：
+- 过滤（tag / 日期）+ 相关度打分（关键词命中 × 新近度 × tag × 取用反馈）
+- 命中片段（默认给片段，full=True 才给整条原文）
+- 渲染 memory_search / memory_digest 的文本输出
+- 取用反馈要校验的「当前有效 ID」集合
 
-另外提供 memory_digest 的渲染：一次拿全「FACT 目录 + 最近几条 JOURNAL + notes 列表」，
-给新会话开场、或者上下文被压缩之后回顾用。
+ID 生成与 Markdown 切节在 indexdb.py，这里 re-export 保持旧接口不变。
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
+import math
 import re
-import urllib.parse
 from dataclasses import dataclass, field
 from datetime import date
 
 from .store import MemoryStore, day_of, parse_day
+from . import indexdb
+from .feedback import iter_feedback
+
+# 旧接口 re-export（server.py / 测试仍从 index 导入）
+from .indexdb import ID_VERSION, _ID_CODES, _fingerprint, make_entry_id, \
+    _event_canonical, journal_event_id, detail_sections  # noqa: F401
 
 DEFAULT_NOTE_SNIPPET = 300
-ID_VERSION = "v1"
-
-# 来源类型 → ID 里的短码
-_ID_CODES = {
-    "journal": "j",
-    "journal_archive": "ja",
-    "fact": "f",
-    "detail": "d",
-    "archive": "a",
-    "note": "n",
-}
-
-
-def _fingerprint(text: str) -> str:
-    """条目内容指纹（sha256 前 16 位）。换行统一成 \\n，其余原样。"""
-    norm_text = str(text).replace("\r\n", "\n").replace("\r", "\n")
-    return hashlib.sha256(norm_text.encode("utf-8", errors="replace")).hexdigest()[:16]
-
-
-def make_entry_id(kind: str, path: str, line: int, content: str) -> str:
-    """稳定、可校验的条目 ID：v1:<码>:<相对路径>:L<起始行>:<内容指纹>。
-
-    kind 见 _ID_CODES；path 是记忆目录下的相对路径（统一用 /）；line 从 1 起。
-    内容变了 / 行号变了，ID 就变——旧 ID 随即失效，避免错认到同行的新内容。
-    """
-    code = _ID_CODES[kind]
-    quoted = urllib.parse.quote(str(path).replace("\\", "/"), safe="/._-")
-    return f"{ID_VERSION}:{code}:{quoted}:L{int(line)}:{_fingerprint(content)}"
-
-
-def _event_canonical(entry: dict | None, raw_line: str) -> str:
-    """JOURNAL 事件参与指纹计算的规范文本（ts + 排序后的 tags + text）。"""
-    if not isinstance(entry, dict):
-        return raw_line
-    tags = sorted(str(t) for t in (entry.get("tags") or []))
-    return json.dumps(
-        {"ts": str(entry.get("ts", "")), "tags": tags, "text": str(entry.get("text", ""))},
-        ensure_ascii=False, sort_keys=True,
-    )
-
-
-def _journal_event_id(kind: str, path_name: str, line_no: int,
-                      raw_line: str, entry: dict | None) -> str:
-    return make_entry_id(kind, path_name, line_no, _event_canonical(entry, raw_line))
+SNIPPET_WIDTH = 110
 
 
 @dataclass
@@ -75,6 +38,8 @@ class EventHit:
     tags: list[str] = field(default_factory=list)
     line: int = 0
     id: str = ""
+    score: float = 0.0
+    snippet: str = ""
 
 
 @dataclass
@@ -83,6 +48,7 @@ class LineHit:
     line: int
     text: str
     id: str = ""
+    score: float = 0.0
 
 
 @dataclass
@@ -91,6 +57,8 @@ class SectionHit:
     snippet: str
     line: int = 0
     id: str = ""
+    score: float = 0.0
+    name: str = ""
 
 
 @dataclass
@@ -101,185 +69,243 @@ class SearchResult:
     archive_lines: list[LineHit] = field(default_factory=list)
     detail_sections: list[SectionHit] = field(default_factory=list)
     note_lines: list[LineHit] = field(default_factory=list)
+    total_events: int = 0
+
+
+# ── 打分 ──────────────────────────────────────────────────
+
+def _query_terms(q: str) -> list[str]:
+    return [t for t in re.split(r"\s+", q.strip().lower()) if t]
+
+
+def _make_snippet(text: str, terms: list[str], width: int = SNIPPET_WIDTH) -> str:
+    """命中关键词前后各取一段；没有命中（空查询）就只截前面。"""
+    if not terms:
+        return text if len(text) <= width else text[: width - 1] + "…"
+    low = text.lower()
+    pos = -1
+    for t in terms:
+        p = low.find(t)
+        if p >= 0 and (pos < 0 or p < pos):
+            pos = p
+    if pos < 0:
+        return text if len(text) <= width else text[: width - 1] + "…"
+    half = max(20, (width - 12) // 2)
+    start = max(0, pos - half)
+    end = min(len(text), start + width)
+    s = text[start:end]
+    if start > 0:
+        s = "…" + s
+    if end < len(text):
+        s = s + "…"
+    return s
+
+
+def _recency_bonus(day: str | None, today: date) -> float:
+    if not day:
+        return 0.0
+    try:
+        d = date.fromisoformat(day[:10])
+    except ValueError:
+        return 0.0
+    days = max(0, (today - d).days)
+    # 只做轻度加权：旧事不能因为「旧」就沉底（记忆曲线衰减的终点是一句话，不是消失）
+    return 1.2 * math.exp(-days / 180.0)
+
+
+def _score(q: str, terms: list[str], haystack: str, *, day: str | None,
+           tags: list[str], today: date, fb_weight: float = 0.0,
+           extra: float = 0.0) -> float | None:
+    """返回相关度分数；不匹配返回 None。q 为空时返回 0（纯过滤）。"""
+    if not q:
+        return 0.0
+    hs = haystack.lower()
+    phrase = q.lower()
+    if phrase in hs:
+        cnt = hs.count(phrase)
+        base = 10.0 + min(5.0, (cnt - 1) * 1.0)
+    else:
+        hits = sum(1 for t in terms if t in hs)
+        if hits == 0:
+            return None
+        base = 6.0 * hits / len(terms)
+    score = base + _recency_bonus(day, today)
+    tag_l = {str(t).lower() for t in tags}
+    term_hits = sum(1 for t in terms if any(t in tg for tg in tag_l))
+    if term_hits:
+        score += min(3.0, 1.5 * term_hits)
+    score += fb_weight + extra
+    return score
+
+
+def _feedback_weights(store: MemoryStore) -> dict[str, float]:
+    """从 feedback.jsonl 里算出每个条目 ID 的加权：used/modified 加分，unused 轻扣。"""
+    out: dict[str, float] = {}
+    try:
+        for rec in iter_feedback(store.root):
+            mid = str(rec.get("id", ""))
+            if not mid:
+                continue
+            out[mid] = min(3.0, out.get(mid, 0.0) + (1.5 if rec["verdict"] != "unused" else -0.065 * 3))
+    except Exception:
+        pass
+    return out
 
 
 # ── 匹配 ──────────────────────────────────────────────────
 
-def _match_events(store: MemoryStore, path, *, kind: str, q: str, want_tags: list[str],
-                  d_after: date | None, d_before: date | None, limit: int) -> list[EventHit]:
-    """按 query / tag / 日期过滤一份 JSONL；坏行退化成原文子串匹配。"""
+def _tag_ok(etags: list[str], want_tags: list[str]) -> bool:
+    if not want_tags:
+        return True
+    low = {str(t).lower() for t in etags}
+    return any(t in low for t in want_tags)
+
+
+def _day_ok(day: str | None, d_after, d_before) -> bool:
+    if not d_after and not d_before:
+        return True
+    if not day:
+        return False
+    d = date.fromisoformat(day[:10])
+    if d_after and d < d_after:
+        return False
+    if d_before and d > d_before:
+        return False
+    return True
+
+
+def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: list[str],
+                  d_after, d_before, limit: int, today: date,
+                  fb_weights: dict[str, float]) -> list[EventHit]:
     hits: list[EventHit] = []
-    if not path.exists():
-        return hits
-    for lineno, line in enumerate(store.read_lines(path), 1):
-        try:
-            e = json.loads(line)
-        except json.JSONDecodeError:
-            if q and q in line.lower():
-                hits.append(EventHit("", line, [],
-                                     line=lineno,
-                                     id=_journal_event_id(kind, path.name, lineno, line, None)))
+    for e in events:
+        if not _day_ok(e["day"], d_after, d_before):
             continue
-        body = str(e.get("text", ""))
-        etags = [str(t) for t in (e.get("tags") or [])]
-        if q and q not in body.lower() and q not in line.lower():
+        if not _tag_ok(e["tags"], want_tags):
             continue
-        if want_tags and not any(t in {x.lower() for x in etags} for t in want_tags):
+        haystack = e["text"] + " " + " ".join(e["tags"])
+        sc = _score(q, terms, haystack, day=e["day"], tags=e["tags"], today=today,
+                    fb_weight=fb_weights.get(e["id"], 0.0))
+        if sc is None:
             continue
-        if d_after or d_before:
-            d = day_of(e.get("ts", ""))
-            if d is None or (d_after and d < d_after) or (d_before and d > d_before):
-                continue
-        hits.append(EventHit(str(e.get("ts", "")), body, etags,
-                             line=lineno,
-                             id=_journal_event_id(kind, path.name, lineno, line, e)))
+        hits.append(EventHit(
+            ts=e["ts"], text=e["text"], tags=e["tags"], line=e["line"], id=e["id"],
+            score=sc, snippet=_make_snippet(e["text"], terms),
+        ))
+    # 打分排序：有 query 按相关度（同分旧的在后、新的在前），没有 query 保持时间顺序取最近
+    hits.sort(key=lambda h: (h.score, h.ts), reverse=True)
+    if q:
+        return hits[:limit]
+    # 空查询：按时间（文件/行序）取最后 limit 条
+    hits.sort(key=lambda h: h.ts)
     return hits[-limit:]
 
 
-def _detail_sections(dtxt: str):
-    """把 FACT.detail.md 按 `## ` 切节，产出 (起始行号, 标题, 节正文, 节纯文本)。
-
-    节纯文本 = 标题行 + 换行 + 节内容（不含 `## ` 前缀），与原 search 的匹配口径一致。
-    """
-    lines = dtxt.splitlines()
-    i, n = 0, len(lines)
-    while i < n:
-        if lines[i].startswith("## "):
-            j = i + 1
-            while j < n and not lines[j].startswith("## "):
-                j += 1
-            block = lines[i:j]
-            title = block[0][3:].strip()
-            body_lines = block[1:]
-            body_text = "\n".join(body_lines)
-            yield i + 1, title, body_lines, (title + "\n" + body_text)
-            i = j
-        else:
-            i += 1
-
+# ── 检索入口 ──────────────────────────────────────────────
 
 def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
            after: str = "", before: str = "", include_archive: bool = True,
-           include_notes: bool = True) -> SearchResult:
-    q = (query or "").strip().lower()
+           include_notes: bool = True, full: bool = False) -> SearchResult:
+    q = (query or "").strip()
+    ql = q.lower()
+    terms = _query_terms(q)
     want_tags = [t.strip().lower() for t in (tag or "").split(",") if t.strip()]
     d_after, d_before = parse_day(after), parse_day(before)
+    today = date.today()
+    limit = max(1, int(limit or 20))
+
+    idx = indexdb.get_index(store)
+    idx.refresh()
 
     res = SearchResult(query=query or "")
-    res.events = _match_events(store, store.journal(), kind="journal", q=q, want_tags=want_tags,
-                               d_after=d_after, d_before=d_before, limit=limit)
+    fb = _feedback_weights(store)
 
-    if include_archive:
-        res.archived_events = _match_events(store, store.journal_archive(), kind="journal_archive",
-                                            q=q, want_tags=want_tags,
-                                            d_after=d_after, d_before=d_before, limit=limit)
+    ev_all = idx.all_events(include_archive=include_archive)
+    res.total_events = sum(1 for e in ev_all if e["kind"] == "journal")
+    main_ev = [e for e in ev_all if e["kind"] == "journal"]
+    arch_ev = [e for e in ev_all if e["kind"] == "journal_archive"]
 
-    # 归档文件（*.archive.md）：按行子串匹配
-    if q and include_archive:
-        for f in store.archive_files():
-            try:
-                lines = store.read_lines(f)
-            except OSError:
+    main_hits = _match_events(main_ev, q=ql, terms=terms, want_tags=want_tags,
+                              d_after=d_after, d_before=d_before, limit=limit,
+                              today=today, fb_weights=fb)
+    arch_hits = _match_events(arch_ev, q=ql, terms=terms, want_tags=want_tags,
+                              d_after=d_after, d_before=d_before, limit=limit,
+                              today=today, fb_weights=fb) if include_archive else []
+
+    if full:
+        for h in (*main_hits, *arch_hits):
+            h.snippet = h.text
+    res.events = main_hits
+    res.archived_events = arch_hits
+
+    # 归档文件（*.archive.md）：逐行匹配
+    if ql and include_archive:
+        for row in idx.all_lines("archive"):
+            line = row["text"]
+            if ql not in line.lower():
                 continue
-            for i, line in enumerate(lines, 1):
-                if q in line.lower():
-                    s = line.strip()
-                    if len(s) > DEFAULT_NOTE_SNIPPET:
-                        s = s[:DEFAULT_NOTE_SNIPPET] + "…"
-                    res.archive_lines.append(
-                        LineHit(f.name, i, s, id=make_entry_id("archive", f.name, i, line)))
-
-    # notes/*.md（手写笔记）：按行子串匹配
-    if q and include_notes:
-        for f in store.note_files():
-            try:
-                lines = store.read_lines(f)
-            except OSError:
+            sc = _score(ql, terms, line, day=None, tags=[], today=today,
+                        fb_weight=fb.get(row["id"], 0.0))
+            if sc is None:
                 continue
-            rel = f"notes/{f.name}"
-            for i, line in enumerate(lines, 1):
-                if q in line.lower():
-                    s = line.strip()
-                    if len(s) > DEFAULT_NOTE_SNIPPET:
-                        s = s[:DEFAULT_NOTE_SNIPPET] + "…"
-                    res.note_lines.append(
-                        LineHit(rel, i, s, id=make_entry_id("note", rel, i, line)))
+            s = line.strip()
+            if len(s) > DEFAULT_NOTE_SNIPPET:
+                s = s[:DEFAULT_NOTE_SNIPPET] + "…"
+            res.archive_lines.append(LineHit(row["file"], row["line"], s, id=row["id"], score=sc))
+        res.archive_lines.sort(key=lambda h: h.score, reverse=True)
 
-    # FACT 资料层（FACT.detail.md）：按节匹配，给出节名 + 首条命中行
-    if q and store.detail().exists():
-        try:
-            dtxt = store.read_text(store.detail())
-        except OSError:
-            dtxt = ""
-        for start_line, title, body_lines, sec_text in _detail_sections(dtxt):
-            if q not in sec_text.lower():
+    # notes/*.md：逐行匹配
+    if ql and include_notes:
+        for row in idx.all_lines("note"):
+            line = row["text"]
+            if ql not in line.lower():
                 continue
-            snippet = next((ln.strip() for ln in body_lines if q in ln.lower()), "")
+            sc = _score(ql, terms, line, day=None, tags=[], today=today,
+                        fb_weight=fb.get(row["id"], 0.0))
+            if sc is None:
+                continue
+            s = line.strip()
+            if len(s) > DEFAULT_NOTE_SNIPPET:
+                s = s[:DEFAULT_NOTE_SNIPPET] + "…"
+            res.note_lines.append(LineHit(row["file"], row["line"], s, id=row["id"], score=sc))
+        res.note_lines.sort(key=lambda h: h.score, reverse=True)
+
+    # 小节（FACT.detail.md 等）：按节匹配
+    if ql:
+        for sec in idx.all_sections():
+            body = sec["body"]
+            if ql not in body.lower():
+                continue
+            sc = _score(ql, terms, sec["title"] + "\n" + body, day=None, tags=[],
+                        today=today, fb_weight=fb.get(sec["id"], 0.0), extra=1.0)
+            if sc is None:
+                continue
+            snippet = next((ln.strip() for ln in body.splitlines() if ql in ln.lower()), "")
             if len(snippet) > 240:
                 snippet = snippet[:240] + "…"
             res.detail_sections.append(
-                SectionHit(title, snippet, line=start_line,
-                           id=make_entry_id("detail", "FACT.detail.md", start_line, sec_text)))
+                SectionHit(sec["title"], snippet, line=sec["line"], id=sec["id"],
+                           score=sc, name=sec["file"]))
+        res.detail_sections.sort(key=lambda h: h.score, reverse=True)
 
     return res
 
 
 # ── 取用反馈：校验 ID 当前是否仍对应某个有效条目 ──────────────────
 
-def _collect_valid_ids(store: MemoryStore) -> set[str]:
-    """枚举当前所有可被 memory_search 命中的条目，算出它们此刻的有效 ID。"""
-    ids: set[str] = set()
-
-    for path, kind in ((store.journal(), "journal"), (store.journal_archive(), "journal_archive")):
-        if not path.exists():
-            continue
-        try:
-            lines = store.read_lines(path)
-        except OSError:
-            continue
-        for lineno, line in enumerate(lines, 1):
-            if not line.strip():
-                continue
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                e = None
-            ids.add(_journal_event_id(kind, path.name, lineno, line, e))
-
-    for f in store.archive_files():
-        try:
-            lines = store.read_lines(f)
-        except OSError:
-            continue
-        for lineno, line in enumerate(lines, 1):
-            if line.strip():
-                ids.add(make_entry_id("archive", f.name, lineno, line))
-
-    for f in store.note_files():
-        rel = f"notes/{f.name}"
-        try:
-            lines = store.read_lines(f)
-        except OSError:
-            continue
-        for lineno, line in enumerate(lines, 1):
-            if line.strip():
-                ids.add(make_entry_id("note", rel, lineno, line))
-
-    if store.detail().exists():
-        try:
-            dtxt = store.read_text(store.detail())
-        except OSError:
-            dtxt = ""
-        for start_line, _title, _body_lines, sec_text in _detail_sections(dtxt):
-            ids.add(make_entry_id("detail", "FACT.detail.md", start_line, sec_text))
-
-    return ids
-
-
 def validate_entry_ids(store: MemoryStore, ids: list[str]) -> list[str]:
     """返回 ids 里当前无效 / 已失效的那些（顺序保留）。"""
-    valid = _collect_valid_ids(store)
+    idx = indexdb.get_index(store)
+    idx.refresh()
+    valid = idx.valid_ids()
     return [x for x in ids if x not in valid]
+
+
+def journal_count(store: MemoryStore) -> int:
+    """主 JOURNAL 当前条数（从派生索引取，不必整份重读 JSONL）。"""
+    idx = indexdb.get_index(store)
+    idx.refresh()
+    return idx.count_journal()
 
 
 def _empty_reason(res: SearchResult, tag: str, after: str, before: str) -> str:
@@ -306,10 +332,10 @@ def render_search(res: SearchResult, limit: int = 20, tag: str = "",
 
     out: list[str] = []
     if res.events:
-        out.append(f"找到 {len(res.events)} 条 JOURNAL 事件（最近 {len(res.events)} 条）：")
+        out.append(f"找到 {len(res.events)} 条 JOURNAL 事件（按相关度）：")
         for h in res.events:
             tail = f"　（tags: {', '.join(h.tags)}）" if h.tags else ""
-            out.append(f"[{h.ts}] {h.text}{tail}  [id: {h.id}]")
+            out.append(f"[{h.ts}] {h.snippet}{tail}  [id: {h.id}]")
     else:
         q = (res.query or "").strip()
         out.append(f"JOURNAL 里没找到{'含 ' + repr(q) if q else '匹配记录'}（可能只在归档里，见下）")
@@ -318,7 +344,7 @@ def render_search(res: SearchResult, limit: int = 20, tag: str = "",
         out.append(f"归档事件命中 {len(res.archived_events)} 条（JOURNAL.archive.jsonl，不进每次注入，按需 memory_read 读原文）：")
         for h in res.archived_events:
             tail = f"　（tags: {', '.join(h.tags)}）" if h.tags else ""
-            out.append(f"[{h.ts}]（归档） {h.text}{tail}  [id: {h.id}]")
+            out.append(f"[{h.ts}]（归档） {h.snippet}{tail}  [id: {h.id}]")
 
     if res.archive_lines:
         out.append("归档文件命中 %d 行（不进每次注入，按需 memory_read 读原文）：" % len(res.archive_lines))
@@ -341,6 +367,33 @@ def render_search(res: SearchResult, limit: int = 20, tag: str = "",
         out.append("（取用后可回调 memory_feedback(id=\"…\", verdict=\"used|modified|unused\") 回报；条目内容变了 ID 会失效）")
 
     return "\n".join(out)
+
+
+def recall(store: MemoryStore, query: str = "", limit: int = 5,
+           budget_chars: int = 1800) -> str:
+    """一步取回最相关的几条记忆全文（带预算截断），适合开场/问题前回想。"""
+    res = search(store, query=query, limit=max(1, int(limit or 5)), full=True)
+    blocks: list[str] = []
+    for h in res.events:
+        blocks.append(f"[{h.ts}] {h.text}  [id: {h.id}]")
+    for h in res.archived_events:
+        blocks.append(f"[{h.ts}]（归档） {h.text}  [id: {h.id}]")
+    for h in res.detail_sections[:limit]:
+        blocks.append(f"[资料层·{h.title}] {h.snippet}  [id: {h.id}]")
+    for h in res.note_lines[:limit]:
+        blocks.append(f"[{h.name}:{h.line}] {h.text}  [id: {h.id}]")
+    if not blocks:
+        return _empty_reason(res, "", "", "")
+    out: list[str] = []
+    used = 0
+    budget = max(200, int(budget_chars or 1800))
+    for b in blocks:
+        if out and used + len(b) > budget:
+            break
+        out.append(b[:budget])
+        used += len(b) + 1
+    suffix = "\n…（已按预算截断；更多用 memory_search 查）" if len(out) < len(blocks) else ""
+    return f"相关记忆（{len(out)} 条，按相关度）：\n" + "\n".join(out) + suffix
 
 
 # ── 摘要（开场 / 压缩后回顾）────────────────────────────────
@@ -390,22 +443,18 @@ def digest(store: MemoryStore, recent: int = 10) -> str:
     if outline or store.fact().exists():
         out.append("")
         if outline:
-            out.append(f"【FACT.md 目录】（{len(outline)} 节；读某一节用 memory_read(filename=\"FACT.md\", offset=L, limit=N)）")
+            out.append(f"【FACT.md 目录】（{len(outline)} 节；读某一段用 memory_read(filename=\"FACT.md\", offset=L, limit=N)）")
             out.extend(outline[:60])
             if len(outline) > 60:
                 out.append(f"  … 还有 {len(outline) - 60} 节")
         else:
             out.append("【FACT.md 目录】（未发现 ## 小节标题）")
 
-    # 最近 JOURNAL
-    entries: list[dict] = []
-    jp = store.journal()
-    if jp.exists():
-        for line in store.read_lines(jp)[-recent:]:
-            try:
-                entries.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    # 最近 JOURNAL（从派生索引取，不用每次重读 JSONL）
+    idx = indexdb.get_index(store)
+    idx.refresh()
+    ev = [e for e in idx.all_events(include_archive=False) if e["kind"] == "journal"]
+    entries = ev[-recent:]
     if entries:
         out.append("")
         out.append(f"【最近 {len(entries)} 条 JOURNAL】")

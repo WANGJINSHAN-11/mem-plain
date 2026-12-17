@@ -38,8 +38,8 @@ python -m memplain                    # 模块方式
 
 A **local-first, plain-text long-term memory server** for any MCP client (Cherry Studio, Claude Desktop, DeepSeek Harness, …). Memory lives in four human-readable files under `MEMORY_DIR` — `FACT.md`, `JOURNAL.jsonl`, `SOUL.md`, `USER.md` — so you can open, edit, back up and `git diff` it.
 
-- No database, no vector store, no network calls.
-- Nine tools: `memory_read`, `memory_update`, `memory_append`, `memory_search`, `memory_stats`, `memory_archive_journal`, `memory_brain`, `memory_digest`, `memory_feedback`.
+- No external database, no vector store, no network calls. (v0.9.0 adds a local SQLite *derived* index under `<MEMORY_DIR>/.index/` — a deletable cache, never the source of truth.)
+- Ten tools: `memory_read`, `memory_update`, `memory_append`, `memory_search`, `memory_recall`, `memory_stats`, `memory_archive_journal`, `memory_brain`, `memory_digest`, `memory_feedback`.
 - Portable paths: `MEMORY_DIR` env var; memory is plain files, so it syncs by `git` alone.
 - Safety: shrink protection on `FACT.md` (refuses writes that shrink it below 1 KB or to less than 1/3 of its size), automatic `*.bak-<timestamp>` backup before every overwrite, read whitelist.
 - Requires Python ≥ 3.10 and `mcp >= 2.3.0`.
@@ -163,19 +163,21 @@ python -m venv .venv
 把上面的 Python 换成 `<仓库路径>/.venv/bin/python`、`server.py` 换成 `<仓库路径>/server.py` 即可。
 `examples/` 里有三个现成文件：`cherry-studio.json`、`claude-desktop.json`、`deepseek-harness.patch.yml`。
 
-> ⚠️ **多个客户端同时开着时**：`memory_update` 是整篇覆盖 `FACT.md`，两个客户端同时写会互相覆盖。
-> 约定同一时间只让一个客户端写长期记忆；`memory_append`（追加）可以随便并发。
+> ⚠️ **多个客户端同时开着时**：v0.9.0 起所有写入口（`memory_update` / `memory_append` / `memory_archive_journal` /
+> 底层 `write_text` / `append_lines`）都走跨进程写锁（`.memory.lock`，Windows `msvcrt` / POSIX `fcntl`，同线程可重入），
+> 读-改-写整段互斥；仍建议同一时间只让一个客户端整篇写 `FACT.md`（语义上仍是「最后写的人覆盖」，锁只防写坏）。
 
 ---
 
-## 九个工具
+## 十个工具
 
 | 工具 | 作用 |
 |---|---|
 | `memory_read(filename="FACT.md", tail=0, offset=0, limit=0)` | 读记忆文件；`tail=N` 读末尾 N 行；`offset`/`limit` 按行号读一段（读归档时最省 token）。可读 `FACT.md` / `FACT.detail.md` / `FACT.archive.md` / `JOURNAL.jsonl` / `JOURNAL.archive.jsonl` / `SOUL.md` / `USER.md` / `notes/<名称>.md` |
 | `memory_update(content)` | 整篇覆盖 `FACT.md`；**写入前自动备份** + **缩水保护** |
 | `memory_append(text, tags=[], merge=True)` | 往 `JOURNAL.jsonl` 追加一条事件；**默认「巩固」**：与今天某条相似度 ≥90% 就并进那条，不新增 |
-| `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层**；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）；`include_archive=False` 只搜主 JOURNAL。每条命中带 `[id: …]` 可回调反馈 |
+| `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True, include_notes=True, full=False)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层** + `notes/*.md`；有 query 时**按相关度排序**（整句命中/多词覆盖 × 复现次数 + 轻度新近度 + tag + 取用反馈），默认每条只给**命中片段**（`full=True` 给整条原文）；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）与 `include_archive=False`。每条命中带 `[id: …]` 可回调反馈 |
+| `memory_recall(query="", limit=5, budget_chars=1800)` | **一步取回**：最相关的几条记忆原文（带 ID），按字符预算截断——开场 / 回答历史问题前先回忆用；要过滤、分页、片段就换 `memory_search` |
 | `memory_archive_journal(keep=600)` | **条数归档**：把 `JOURNAL.jsonl` 最老的条目搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）；搬之前两个文件都先备份，按 `(ts, text[:80])` 去重，重复调用不会重复归档 |
 | `memory_stats()` | **记忆体检（只读）**：各文件体积/行数/条数、最后修改时间与距今天数、JOURNAL 首末时间与今日新增（到 600 条的 90% 会提醒）、备份占用、取用反馈摘要；超阈值给整理提示 |
 | `memory_brain(style="neuron")` | **把记忆画成图**：`neuron`（默认）生成神经元网络图、`star` 生成星图，写到 `<MEMORY_DIR>/记忆脑图.html`（星图为 `记忆地图.html`）；单文件自包含，双击即看。见下面「可视化」一节 |
@@ -193,6 +195,7 @@ python -m venv .venv
 | 记一条事件（只写结论，不抄原文） | `memory_append(text="...", tags=["项目"])` |
 | 手动补一条重复内容（不想合并） | `memory_append(text="...", merge=False)` |
 | 找以前记过的事 | `memory_search(query="关键词")`（默认连归档一起搜） |
+| 开场先回忆几条相关的事（不用自己翻） | `memory_recall(query="关键词")` |
 | 找已经搬进归档的旧事 | 同上，不用额外参数；需要看原文就 `memory_read(filename="FACT.archive.md")` |
 | 看某个方向最近都发生了什么 | `memory_search(tag="项目")` 或 `memory_search(after="2026-10-01", before="2026-10-31")` |
 | 先看记忆整体状态、该不该整理 | `memory_stats()` |
@@ -219,7 +222,9 @@ python -m venv .venv
 ├── SOUL.md                 人格定义（只读）
 ├── USER.md                 用户档案（只读）
 ├── feedback.jsonl          取用反馈（可选）：memory_feedback 追加写的日志，不进注入、不影响搜索
-└── notes/                  手写笔记（可选）：`memory_read(filename="notes/xxx.md")` 读，`memory_search` 默认也搜
+├── .index/                 派生索引缓存（自动生成）：SQLite memory.db（+ WAL），可随时整个删掉重建；不进 git
+├── .memory.lock            跨进程写锁文件（自动生成，空文件）；不进 git
+├── notes/                  手写笔记（可选）：`memory_read(filename="notes/xxx.md")` 读，`memory_search` 默认也搜
 ```
 
 `JOURNAL.jsonl` 每行格式（时间戳统一 **UTC、`Z` 结尾、毫秒**，方便跨机器合并排序）：
@@ -255,8 +260,9 @@ memory-mcp/
 ├── memplain/
 │   ├── __init__.py            包入口（导出 main、__version__）
 │   ├── __main__.py            支持 python -m memplain
-│   ├── store.py               存储层：路径解析、原子写、备份、追加、notes/
-│   ├── index.py               检索/摘要：search、render_search、digest、条目 ID 校验
+│   ├── store.py               存储层：路径解析、原子写、备份、追加、notes/、跨进程写锁
+│   ├── indexdb.py             派生索引（SQLite）：增量刷新、可删可重建、条目 ID 生成、切节
+│   ├── index.py               检索/摘要：打分、片段、render_search、digest、recall、ID 校验
 │   ├── feedback.py            取用反馈：feedback.jsonl 加锁追加、容错读取、统计
 │   ├── server.py              MCP 工具注册与参数校验（薄壳）
 │   ├── brain.py               记忆脑图：神经元视图 → 自包含 HTML
@@ -265,7 +271,7 @@ memory-mcp/
 ├── server.py                  兼容层：老配置里写 server.py 路径照样能跑
 ├── pyproject.toml             打包配置（`pip install memplain`）
 ├── requirements.txt           源码方式的依赖（只有 mcp）
-├── _test.py                   本地自检：临时目录 + 完整握手 + 九个工具 + 越权断言
+├── _test.py                   本地自检：临时目录 + 完整握手 + 十个工具 + 越权断言
 ├── README.md / CHANGELOG.md / LICENSE
 ├── examples/                  三个客户端的接入配置示例
 └── templates/                 记忆文件骨架
@@ -306,15 +312,17 @@ memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 
 ---
 
-## 设计取舍：为什么不用数据库 / 向量库
+## 设计取舍：真源纯文本，索引只是派生缓存
 
 - **可读**：出问题打开文件就能看，不用工具、不用查询语句
 - **可迁移**：换机器拷一个目录就完事，没有导出/导入格式
 - **可版本化**：`git diff` 能看见记忆是怎么长出来的
-- **便宜**：一个进程、零 embedding、零索引，不额外烧 token
-- **缺点**：`memory_search` 只是关键词子串匹配，没有语义检索；`FACT.md` 变大后要配合 `tail` 分页读，或先用 `memory_stats()` 看体积再决定是否整理
+- **派生索引不破坏以上三条**：v0.9.0 的 `memory_search` 走 SQLite（`<MEMORY_DIR>/.index/memory.db`），
+  但它只是纯文本的缓存——删掉 `.index/` 下次调用自动重建，校验/ID 仍按文本内容指纹算，不写任何东西进真源
+- **锁定边界**：写路径走跨进程文件锁（`.memory.lock`），防的是并发写坏；语义上仍是「最后写的人覆盖」
+- **缺点**：`memory_search` 仍是关键词（子串）匹配，没有 embedding 语义检索；`FACT.md` 变大后要配合 `tail` 分页读，或先用 `memory_stats()` 看体积再决定是否整理
 
-这些缺点是有意接受的——记忆量在"几千条事件、几十 KB 正文"这个量级时，纯文本完全够用，
+这些缺点是有意接受的——记忆量在"几千条事件、几十 KB 正文"这个量级时，关键词检索完全够用，
 而可读、可改、可迁移的价值远大于语义检索。
 
 ---
@@ -331,7 +339,7 @@ memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前已发布 **v0.8.0**（2026-12-15）；`memory_feedback` 取用反馈在「未发布」节，等下一版号。
+见 [CHANGELOG.md](CHANGELOG.md)。当前已发布 **v0.9.0**（2026-12-17）：派生索引重做 `memory_search`、`memory_recall` 新工具、跨进程写锁；`memory_feedback` 取用反馈与本次重写同版发布。
 
 ## 许可
 

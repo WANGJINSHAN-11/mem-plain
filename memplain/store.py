@@ -13,10 +13,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
 
@@ -73,6 +75,74 @@ class MemoryStore:
     def __init__(self, root: str | os.PathLike | None = None) -> None:
         self.root = Path(root) if root is not None else Path(os.environ.get("MEMORY_DIR") or DEFAULT_DIR)
         self._lock = threading.RLock()
+        self._tstate = threading.local()
+        self._lockfile = self.root / ".memory.lock"
+
+    # ── 进程间锁 ──────────────────────────────────────────
+    # 同一台机器上可能有多个进程同时写这份记忆（DSH、Cherry、计划任务、同步脚本）。
+    # 写入都是「读-改-写」（合并、归档、重建索引），只靠进程内 RLock 挡不住别的进程。
+    # 这里用一把锁文件：同线程可重入，跨线程/跨进程互斥。
+
+    @contextlib.contextmanager
+    def locked(self, timeout: float = 15.0):
+        """跨进程写锁；同一线程内嵌套调用可重入。"""
+        with self._lock:
+            depth = getattr(self._tstate, "depth", 0)
+            if depth == 0:
+                self.root.mkdir(parents=True, exist_ok=True)
+                fh = open(self._lockfile, "a+b")
+                try:
+                    self._acquire_file_lock(fh, timeout)
+                except BaseException:
+                    fh.close()
+                    raise
+                self._tstate.fh = fh
+            self._tstate.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._tstate.depth -= 1
+                if self._tstate.depth == 0:
+                    fh = self._tstate.fh
+                    self._tstate.fh = None
+                    try:
+                        self._release_file_lock(fh)
+                    finally:
+                        fh.close()
+
+    @staticmethod
+    def _acquire_file_lock(fh, timeout: float) -> None:
+        deadline = time.time() + timeout
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(fh.fileno()).st_size == 0:
+                fh.write(b"\n")
+                fh.flush()
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError:
+                    if time.time() >= deadline:
+                        raise TimeoutError(f"等待记忆写锁超时（{timeout:.0f}s）：{fh.name}")
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+    @staticmethod
+    def _release_file_lock(fh) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
 
     # ── 路径 ──────────────────────────────────────────────
 
@@ -152,7 +222,7 @@ class MemoryStore:
 
     def write_text(self, path: Path, text: str, *, backup: bool = True, newline: str | None = None) -> str | None:
         """原子写整份文本。返回备份路径（没备份时 None）。"""
-        with self._lock:
+        with self.locked():
             bak = self.backup(path) if backup else None
             self._atomic_write(path, text, newline=newline)
             return bak
@@ -167,7 +237,7 @@ class MemoryStore:
         lines = [str(ln).rstrip("\r\n") for ln in lines if str(ln).strip()]
         if not lines:
             return
-        with self._lock:
+        with self.locked():
             path.parent.mkdir(parents=True, exist_ok=True)
             need_nl = False
             if path.exists() and path.stat().st_size > 0:

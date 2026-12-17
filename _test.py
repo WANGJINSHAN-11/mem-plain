@@ -70,8 +70,8 @@ try:
     names = [t["name"] for t in r["result"]["tools"]]
     print("tools/list ->", names)
     assert names == ["memory_read", "memory_update", "memory_append", "memory_search",
-                     "memory_archive_journal", "memory_stats", "memory_brain", "memory_digest",
-                     "memory_feedback"], names
+                     "memory_recall", "memory_archive_journal", "memory_stats", "memory_brain",
+                     "memory_digest", "memory_feedback"], names
 
     # 1) 读一个还不存在的文件
     print("memory_read(空) ->", call(3, "memory_read", {"filename": "FACT.md"}))
