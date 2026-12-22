@@ -45,7 +45,7 @@ memplain-embed build                  # 给当前记忆目录建/更新向量库
 ```
 
 模型在 `~/.memplain/models/bge-small-zh-v1.5/`，向量在 `<记忆目录>/.index/vectors.db`（派生缓存，删了会重建）。
-装好后 `memory_search` 是**词法优先、语义兜底**：关键词有命中就按词法排序（不掺向量）；关键词一条都没命中时才用向量相似度捞。`semantic=False` 可关掉。没有模型 / 没装依赖时静默退回纯词法，行为不变。
+装好后 `memory_search` 是**词法优先 + 候选内语义重排**：关键词命中的候选按「词法分 + 0.5×余弦」重排（只改顺序，不加新条目）；关键词一条都没命中时才用向量相似度兜底。`semantic=False` 可关掉。没有模型 / 没装依赖时静默退回纯词法，行为不变。
 
 ## English quick start
 
@@ -355,7 +355,7 @@ memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v0.10.2**（2026-12-22）：修了三个 bug（归档误去重、反馈 ID 跨行号失效、索引残留）；可选语义检索（bge-small-zh-v1.5 量化 ONNX，`memplain-embed` 下载/构建，词法优先、语义兜底，`semantic=False` 可关）；向量矩阵进程内缓存 + 线程数可配（`MEMPlAIN_EMB_THREADS`）。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v0.10.3**（2026-12-22）：修了三个 bug（归档误去重、反馈 ID 跨行号失效、索引残留）；可选语义检索（bge-small-zh-v1.5 量化 ONNX，`memplain-embed` 下载/构建，词法优先 + 候选内语义重排 + 词法全空兜底，`semantic=False` 可关）；向量矩阵进程内缓存 + 线程数可配（`MEMPlAIN_EMB_THREADS`）。
 
 ## 许可
 

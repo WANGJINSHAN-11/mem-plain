@@ -256,6 +256,20 @@ def similarities(store, embedder: Embedder, query: str) -> dict[str, float]:
     return {i: float(s) for i, s in zip(ids, sims)}
 
 
+def embed_similarities(embedder: Embedder, query: str, texts: list[str]) -> list[float]:
+    """给少量候选文本打语义分（query 与每条 texts 的余弦）。
+
+    候选内重排用：不碰全量向量表，每查只 embed 十几条候选。
+    """
+    if not texts:
+        return []
+    import numpy as np
+
+    qv = embedder.embed([query])[0]
+    v = embedder.embed(texts)
+    return [float(x) for x in (v @ qv)]
+
+
 def vector_count(store) -> int:
     try:
         p = _db_path(store.root)

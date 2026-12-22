@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -30,6 +31,8 @@ from .indexdb import ID_VERSION, _ID_CODES, _fingerprint, make_entry_id, \
 
 DEFAULT_NOTE_SNIPPET = 300
 SNIPPET_WIDTH = 110
+# 候选内重排的语义加分权重（仅对词法候选重排，不新增候选）；可用环境变量覆盖
+SEM_RERANK_W = float(os.environ.get("MEMPlAIN_RERANK_W", "0.5"))
 
 
 @dataclass
@@ -185,7 +188,8 @@ def _day_ok(day: str | None, d_after, d_before) -> bool:
 def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: list[str],
                   d_after, d_before, limit: int, today: date,
                   fb_weights: dict[str, float],
-                  sim_map: dict[str, float] | None = None) -> list[EventHit]:
+                  sim_map: dict[str, float] | None = None,
+                  rerank=None) -> list[EventHit]:
     hits: list[EventHit] = []
     for e in events:
         if not _day_ok(e["day"], d_after, d_before):
@@ -213,6 +217,10 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
     # 打分排序：有 query 按相关度（同分旧的在后、新的在前），没有 query 保持时间顺序取最近
     hits.sort(key=lambda h: (h.score, h.ts), reverse=True)
     if q:
+        if rerank is not None and hits:
+            # 候选内重排：只调整词法已命中的候选的分数，不往里加新条目
+            rerank(hits)
+            hits.sort(key=lambda h: (h.score, h.ts), reverse=True)
         hits = hits[:limit]
     else:
         # 空查询：按时间倒序取最新 limit 条（JOURNAL 最新在前）
@@ -254,6 +262,28 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
     idx.refresh()
     fb = _feedback_weights(store)
 
+    # 候选内重排用的嵌入器（模型不在就跳过，退回纯词法）
+    rerank_emb = None
+    if ql and semantic:
+        try:
+            from . import semantic as _sem
+            rerank_emb = _sem.get_embedder()
+        except Exception:
+            rerank_emb = None
+
+    def sem_rerank(hits: list[EventHit]) -> None:
+        """给词法已命中的前若干条候选按语义相似度微调分数（不加新条目）。"""
+        if rerank_emb is None or not hits:
+            return
+        from . import semantic as _sem
+        pool = hits[: max(limit * 3, limit + 10)]
+        try:
+            sims = _sem.embed_similarities(rerank_emb, q, [h.text for h in pool])
+        except Exception:
+            return
+        for h, s in zip(pool, sims):
+            h.score += SEM_RERANK_W * s
+
     def run(sim_map: dict[str, float] | None) -> SearchResult:
         res = SearchResult(query=query or "")
         ev_all = idx.all_events(include_archive=include_archive)
@@ -261,12 +291,15 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
         main_ev = [e for e in ev_all if e["kind"] == "journal"]
         arch_ev = [e for e in ev_all if e["kind"] == "journal_archive"]
 
+        rerank = sem_rerank if sim_map is None else None
         main_hits = _match_events(main_ev, q=ql, terms=terms, want_tags=want_tags,
                                   d_after=d_after, d_before=d_before, limit=limit,
-                                  today=today, fb_weights=fb, sim_map=sim_map)
+                                  today=today, fb_weights=fb, sim_map=sim_map,
+                                  rerank=rerank)
         arch_hits = _match_events(arch_ev, q=ql, terms=terms, want_tags=want_tags,
                                   d_after=d_after, d_before=d_before, limit=limit,
-                                  today=today, fb_weights=fb, sim_map=sim_map) if include_archive else []
+                                  today=today, fb_weights=fb, sim_map=sim_map,
+                                  rerank=rerank) if include_archive else []
 
         if full:
             for h in (*main_hits, *arch_hits):

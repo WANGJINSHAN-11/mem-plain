@@ -305,6 +305,34 @@ try:
     assert "没找到" in gone, gone
     print("回归③ 索引残留 -> OK")
 
+    # ④ 回归（v0.10.3）：候选内重排只改顺序、不加新条目（用假的 embedder 验证）
+    from memplain import index as _idx, semantic as _sem
+    from memplain.store import MemoryStore as _MS
+    _store = _MS(tmp)
+    _calls = {}
+
+    class _FakeEmb:
+        pass
+
+    _orig_get, _orig_sim, _orig_w = _sem.get_embedder, _sem.embed_similarities, _idx.SEM_RERANK_W
+    _sem.get_embedder = lambda: _FakeEmb()
+
+    def _fake_sim(emb, q, texts):
+        _calls["texts"] = list(texts)
+        return [0.9] * len(texts)
+
+    _sem.embed_similarities = _fake_sim
+    _idx.SEM_RERANK_W = 1.0
+    try:
+        base_all = _idx.search(_store, query="换行保护测试事件", limit=100, semantic=False).events
+        rr = _idx.search(_store, query="换行保护测试事件", limit=2, semantic=True).events
+        assert _calls.get("texts"), "候选内重排没有调用语义相似度"
+        assert {h.id for h in rr} <= {h.id for h in base_all}, "重排往结果里加了词法没命中的条目"
+        assert len(rr) <= 2
+    finally:
+        _sem.get_embedder, _sem.embed_similarities, _idx.SEM_RERANK_W = _orig_get, _orig_sim, _orig_w
+    print("回归④ 候选内重排不加新条目 -> OK")
+
     print("\n全部断言通过 ✅")
 finally:
     try:
