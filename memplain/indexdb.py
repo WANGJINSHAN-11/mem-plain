@@ -26,7 +26,7 @@ from datetime import date
 
 from .store import MemoryStore, day_of
 
-ID_VERSION = "v1"
+ID_VERSION = "v2"
 
 # 来源类型 → 条目 ID 里的短码
 _ID_CODES = {
@@ -49,13 +49,14 @@ def _fingerprint(text: str) -> str:
 
 
 def make_entry_id(kind: str, path: str, line: int, content: str) -> str:
-    """稳定、可校验的条目 ID：v1:<码>:<相对路径>:L<起始行>:<内容指纹>。
+    """稳定、可校验的条目 ID：v2:<码>:<相对路径>:<内容指纹>。
 
-    内容变了 / 行号变了，ID 就变——旧 ID 随即失效，避免错认到同行的新内容。
+    不含行号——JOURNAL 最新在前，头部插一条会让所有行号 +1，旧 ID 就全失效了。
+    内容变了 ID 才变，避免错认到同位置的新内容。line 参数保留只为兼容调用方。
     """
     code = _ID_CODES[kind]
     quoted = urllib.parse.quote(str(path).replace("\\", "/"), safe="/._-")
-    return f"{ID_VERSION}:{code}:{quoted}:L{int(line)}:{_fingerprint(content)}"
+    return f"{ID_VERSION}:{code}:{quoted}:{_fingerprint(content)}"
 
 
 def _event_canonical(entry: dict | None, raw_line: str) -> str:
@@ -268,11 +269,11 @@ class MemoryIndex:
             seen = set()
             changed = False
             for rel, kind, path in wanted:
-                seen.add(rel)
                 try:
                     st = path.stat()
                 except OSError:
                     continue
+                seen.add(rel)
                 if existing.get(rel) == (st.st_mtime_ns, st.st_size):
                     continue
                 try:

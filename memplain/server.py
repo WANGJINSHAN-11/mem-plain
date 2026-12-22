@@ -21,6 +21,7 @@ memory-mcp —— 本地纯文本长期记忆 MCP 服务器
 
 import contextlib
 import difflib
+import hashlib
 import io as _io
 import json
 import sys
@@ -281,22 +282,21 @@ def _archive_journal_locked(keep: int) -> str:
     bak_j = STORE.backup(jp)
     bak_a = STORE.backup(ap)
 
-    seen: set[tuple[str, str]] = set()
+    def _dedupe_key(line: str) -> str:
+        """归档去重键 = 整行内容的 SHA-256。
+        不能只看「时间戳 + 前 80 字」：同一天两条开头一样的记录，结尾不同也会被误判成重复丢掉。
+        """
+        return hashlib.sha256(line.strip().encode("utf-8", errors="replace")).hexdigest()
+
+    seen: set[str] = set()
     if ap.exists():
         for ln in STORE.read_lines(ap):
-            try:
-                e = json.loads(ln)
-                seen.add((str(e.get("ts", "")), str(e.get("text", ""))[:80]))
-            except json.JSONDecodeError:
-                seen.add(("", ln.strip()[:80]))
+            if ln.strip():
+                seen.add(_dedupe_key(ln))
 
     new_lines: list[str] = []
     for ln in old:
-        try:
-            e = json.loads(ln)
-            key = (str(e.get("ts", "")), str(e.get("text", ""))[:80])
-        except json.JSONDecodeError:
-            key = ("", ln.strip()[:80])
+        key = _dedupe_key(ln)
         if key in seen:
             continue
         seen.add(key)

@@ -221,7 +221,7 @@ try:
     # 17) 取用反馈（v0.9.0）：search 结果带 [id: …] → memory_feedback → feedback.jsonl
     import re
     hit1 = call(33, "memory_search", {"query": "自检", "limit": 3})
-    ids1 = re.findall(r"\[id: (v1:[^\]]+)\]", hit1)
+    ids1 = re.findall(r"\[id: (v2:[^\]]+)\]", hit1)
     print("memory_search(id) ->", ids1[:1])
     assert ids1, f"search 结果里没有 [id: …]：{hit1[:200]}"
     id1 = ids1[0]
@@ -242,7 +242,7 @@ try:
     assert "拒绝" in bad_v, bad_v
     empty_id = call(37, "memory_feedback", {"verdict": "used"})
     assert "拒绝" in empty_id, empty_id
-    forged = call(38, "memory_feedback", {"verdict": "used", "id": "v1:j:JOURNAL.jsonl:L1:0000000000000000"})
+    forged = call(38, "memory_feedback", {"verdict": "used", "id": "v2:j:JOURNAL.jsonl:0000000000000000"})
     print("memory_feedback(无效 ID) ->", forged)
     assert "拒绝" in forged and "无效" in forged, forged
     n_before = len([l for l in fb_file.read_text(encoding="utf-8").splitlines() if l.strip()])
@@ -250,7 +250,7 @@ try:
 
     # 批量 + 去重：同一批里重复的 id 只记一次
     hit2 = call(39, "memory_search", {"query": "今天下雨", "limit": 3})
-    id2 = re.findall(r"\[id: (v1:[^\]]+)\]", hit2)[0]
+    id2 = re.findall(r"\[id: (v2:[^\]]+)\]", hit2)[0]
     fb_batch = call(40, "memory_feedback", {"verdict": "modified", "ids": [id1, id1, id2]})
     print("memory_feedback(批量) ->", fb_batch)
     assert "已记录 2 条" in fb_batch, fb_batch
@@ -274,6 +274,36 @@ try:
     # （显式关掉语义检索：这里验的是「词法检索没命中」这条路径）
     fb_search = call(42, "memory_search", {"query": "自检测试", "semantic": False})
     assert "没找到" in fb_search, fb_search
+
+    # 18) 回归（v0.10.1）：三个 bug
+    # ① 归档误去重：同时间戳、前 80 字相同、结尾不同的两条，归档后都要留下
+    head = "双胞胎记录：" + "同样的开头" * 16
+    tw1 = json.dumps({"ts": "2026-11-01T00:00:00.000Z", "tags": ["twin"], "text": head + "东楼"}, ensure_ascii=False)
+    tw2 = json.dumps({"ts": "2026-11-01T00:00:00.000Z", "tags": ["twin"], "text": head + "南楼"}, ensure_ascii=False)
+    jp4 = tmp / "JOURNAL.jsonl"
+    jp4.write_text(jp4.read_text(encoding="utf-8").rstrip("\n") + "\n" + tw1 + "\n" + tw2 + "\n", encoding="utf-8")
+    call(43, "memory_archive_journal", {"keep": 10})
+    arch_text = (tmp / "JOURNAL.archive.jsonl").read_text(encoding="utf-8")
+    assert "东楼" in arch_text and "南楼" in arch_text, "归档把同前缀的两条误判成重复丢了一条"
+    print("回归① 归档去重 -> OK")
+
+    # ② 反馈 ID 跨行号稳定：JOURNAL 头部插一条后，旧 ID 仍然有效
+    hit3 = call(44, "memory_search", {"query": "换行保护测试事件", "limit": 3, "semantic": False})
+    id3 = re.findall(r"\[id: (v2:[^\]]+)\]", hit3)[0]
+    call(45, "memory_append", {"text": "头部插入的新事件（测 ID 稳定性）", "tags": ["reg"], "merge": False})
+    ok3 = call(46, "memory_feedback", {"verdict": "used", "id": id3})
+    assert "已记录 1 条" in ok3, ok3
+    print("回归② ID 跨行号稳定 -> OK")
+
+    # ③ 索引残留：删掉源文件后不能再搜到
+    ghost = tmp / "notes" / "2026-12-12-ghost.md"
+    ghost.write_text("# 幽灵\n- 幽灵条目甲乙丙丁\n", encoding="utf-8")
+    got = call(47, "memory_search", {"query": "幽灵条目甲乙丙丁", "semantic": False})
+    assert "notes 命中" in got and "ghost.md" in got, got
+    ghost.unlink()
+    gone = call(48, "memory_search", {"query": "幽灵条目甲乙丙丁", "semantic": False})
+    assert "没找到" in gone, gone
+    print("回归③ 索引残留 -> OK")
 
     print("\n全部断言通过 ✅")
 finally:

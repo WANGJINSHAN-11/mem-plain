@@ -355,7 +355,7 @@ memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v0.10.0**（2026-12-22）：新增可选语义检索（bge-small-zh-v1.5 量化 ONNX，`memplain-embed` 下载/构建，混合排序，`semantic=False` 可关）。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v0.10.1**（2026-12-22）：修了三个 bug（归档误去重、反馈 ID 跨行号失效、索引残留）；可选语义检索（bge-small-zh-v1.5 量化 ONNX，`memplain-embed` 下载/构建，混合排序，`semantic=False` 可关）。
 
 ## 许可
 
