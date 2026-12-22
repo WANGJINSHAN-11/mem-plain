@@ -71,6 +71,7 @@ class SearchResult:
     detail_sections: list[SectionHit] = field(default_factory=list)
     note_lines: list[LineHit] = field(default_factory=list)
     total_events: int = 0
+    semantic_used: bool = False
 
 
 # ── 打分 ──────────────────────────────────────────────────
@@ -183,7 +184,8 @@ def _day_ok(day: str | None, d_after, d_before) -> bool:
 
 def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: list[str],
                   d_after, d_before, limit: int, today: date,
-                  fb_weights: dict[str, float]) -> list[EventHit]:
+                  fb_weights: dict[str, float],
+                  sim_map: dict[str, float] | None = None) -> list[EventHit]:
     hits: list[EventHit] = []
     for e in events:
         if not _day_ok(e["day"], d_after, d_before):
@@ -192,11 +194,17 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
             continue
         low = e.get("low")
         haystack = "" if low is not None else e["text"] + " " + " ".join(e["tags"])
+        sim = sim_map.get(e["id"], 0.0) if sim_map else 0.0
+        sem_extra = max(0.0, sim - 0.30) * 5.0 if (sim_map and q) else 0.0
         sc = _score(q, terms, haystack, day=e["day"], tags=e["tags"], today=today,
-                    fb_weight=fb_weights.get(e["id"], 0.0),
+                    fb_weight=fb_weights.get(e["id"], 0.0), extra=sem_extra,
                     haystack_low=low, tag_l=e.get("tagl"))
         if sc is None:
-            continue
+            # 纯语义命中：余弦够高才入选（词法没命中但意思近）
+            if sim_map and sim >= 0.42:
+                sc = sim * 10.0 + _recency_bonus(e["day"], today) * 0.5 + fb_weights.get(e["id"], 0.0)
+            else:
+                continue
         hits.append(EventHit(
             ts=e["ts"], text=e["text"], tags=e["tags"], line=e["line"], id=e["id"],
             score=sc, snippet="",
@@ -219,7 +227,8 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
 
 def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
            after: str = "", before: str = "", include_archive: bool = True,
-           include_notes: bool = True, full: bool = False) -> SearchResult:
+           include_notes: bool = True, full: bool = False,
+           semantic: bool = True) -> SearchResult:
     q = (query or "").strip()
     ql = q.lower()
     terms = _query_terms(q)
@@ -234,6 +243,18 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
     res = SearchResult(query=query or "")
     fb = _feedback_weights(store)
 
+    # 语义检索（可选）：没有模型 / 没装依赖就静默退回纯词法
+    sim_map: dict[str, float] = {}
+    if ql and semantic:
+        try:
+            from . import semantic as _sem
+            emb = _sem.get_embedder()
+            if emb is not None:
+                sim_map = _sem.similarities(store, emb, q)
+                res.semantic_used = bool(sim_map)
+        except Exception:
+            sim_map = {}
+
     ev_all = idx.all_events(include_archive=include_archive)
     res.total_events = sum(1 for e in ev_all if e["kind"] == "journal")
     main_ev = [e for e in ev_all if e["kind"] == "journal"]
@@ -241,10 +262,10 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
 
     main_hits = _match_events(main_ev, q=ql, terms=terms, want_tags=want_tags,
                               d_after=d_after, d_before=d_before, limit=limit,
-                              today=today, fb_weights=fb)
+                              today=today, fb_weights=fb, sim_map=sim_map)
     arch_hits = _match_events(arch_ev, q=ql, terms=terms, want_tags=want_tags,
                               d_after=d_after, d_before=d_before, limit=limit,
-                              today=today, fb_weights=fb) if include_archive else []
+                              today=today, fb_weights=fb, sim_map=sim_map) if include_archive else []
 
     if full:
         for h in (*main_hits, *arch_hits):
@@ -256,12 +277,15 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
     if ql and include_archive:
         for row in idx.all_lines("archive"):
             line = row["text"]
-            if ql not in line.lower():
+            sim = sim_map.get(row["id"], 0.0) if sim_map else 0.0
+            kw = ql in line.lower()
+            if not kw and sim < 0.42:
                 continue
             sc = _score(ql, terms, line, day=None, tags=[], today=today,
-                        fb_weight=fb.get(row["id"], 0.0))
+                        fb_weight=fb.get(row["id"], 0.0),
+                        extra=(max(0.0, sim - 0.30) * 5.0 if (kw and sim_map) else 0.0))
             if sc is None:
-                continue
+                sc = sim * 10.0
             s = line.strip()
             if len(s) > DEFAULT_NOTE_SNIPPET:
                 s = s[:DEFAULT_NOTE_SNIPPET] + "…"
@@ -272,12 +296,15 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
     if ql and include_notes:
         for row in idx.all_lines("note"):
             line = row["text"]
-            if ql not in line.lower():
+            sim = sim_map.get(row["id"], 0.0) if sim_map else 0.0
+            kw = ql in line.lower()
+            if not kw and sim < 0.42:
                 continue
             sc = _score(ql, terms, line, day=None, tags=[], today=today,
-                        fb_weight=fb.get(row["id"], 0.0))
+                        fb_weight=fb.get(row["id"], 0.0),
+                        extra=(max(0.0, sim - 0.30) * 5.0 if (kw and sim_map) else 0.0))
             if sc is None:
-                continue
+                sc = sim * 10.0
             s = line.strip()
             if len(s) > DEFAULT_NOTE_SNIPPET:
                 s = s[:DEFAULT_NOTE_SNIPPET] + "…"
@@ -288,13 +315,18 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
     if ql:
         for sec in idx.all_sections():
             body = sec["body"]
-            if ql not in body.lower():
+            sim = sim_map.get(sec["id"], 0.0) if sim_map else 0.0
+            kw = ql in body.lower()
+            if not kw and sim < 0.42:
                 continue
             sc = _score(ql, terms, sec["title"] + "\n" + body, day=None, tags=[],
-                        today=today, fb_weight=fb.get(sec["id"], 0.0), extra=1.0)
+                        today=today, fb_weight=fb.get(sec["id"], 0.0),
+                        extra=1.0 + (max(0.0, sim - 0.30) * 5.0 if (kw and sim_map) else 0.0))
             if sc is None:
-                continue
+                sc = sim * 10.0
             snippet = next((ln.strip() for ln in body.splitlines() if ql in ln.lower()), "")
+            if not snippet:
+                snippet = sec["title"]
             if len(snippet) > 240:
                 snippet = snippet[:240] + "…"
             res.detail_sections.append(
@@ -374,6 +406,9 @@ def render_search(res: SearchResult, limit: int = 20, tag: str = "",
         out.append("notes 命中 %d 行（notes/*.md，不进每次注入；memory_read(filename=\"notes/文件名.md\") 读全文）：" % len(res.note_lines))
         for h in res.note_lines[:limit]:
             out.append(f"[{h.name}:{h.line}] {h.text}  [id: {h.id}]")
+
+    if res.semantic_used:
+        out.append("（本次检索含语义匹配：关键词命中与向量相似度混合排序）")
 
     if any(h.id for h in res.events) or any(h.id for h in res.archived_events) \
             or any(h.id for h in res.archive_lines) or any(h.id for h in res.detail_sections) \

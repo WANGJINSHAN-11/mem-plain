@@ -1,5 +1,24 @@
 # 更新日志
 
+## v0.10.0 — 2026-12-22
+
+### 可选语义检索（向量）
+- 新增 `memplain/semantic.py`：本地 `bge-small-zh-v1.5`（量化 ONNX，~24MB，512 维，CLS 池化 + L2 归一化）嵌入层。
+  依赖全部可选（`pip install "memplain[semantic]"` → numpy + onnxruntime + tokenizers≥0.20,<1.0），
+  没装 / 没下载模型时静默退回纯词法，行为与 v0.9.1 完全一致。
+- 向量库是派生缓存：`<记忆目录>/.index/vectors.db`（SQLite，`entry_id` + 模型名 + 512 floats），
+  按 `entry_id` 增量（只给新条目算），模型变了整表重建；删掉自动重建。
+- `memory_search` / `memory_recall` 新增 `semantic: bool = True`：关键词命中时语义相似度做加分
+  （余弦超过 0.30 的部分 × 5，最多 +2.5），关键词没命中时余弦 ≥ 0.42 才入选（分数 = 余弦 × 10）；
+  结果末尾会标注「本次检索含语义匹配」。`semantic=False` 回到纯词法。
+- 覆盖范围：JOURNAL / JOURNAL 归档事件 / 归档文件 / FACT 资料层 / notes（全部条目进同一向量库）。
+- 新命令 `memplain-embed`：`download`（从 hf-mirror 拉模型到 `~/.memplain/models/bge-small-zh-v1.5/`，
+  可用 `MEMPlAIN_MODEL_DIR` 换目录）、`build`（建/更新向量库）、`status`、`search`。
+- 实测（2026-12-22，真实记忆库 893 条 / 32s 全量建库）：查「电脑频繁死机重启是什么毛病」——
+  词法 0 命中，混合后前三条是 12-21 蓝屏 0xA / AMD 音频驱动相关的记录。
+- 测试：`_test.py` 里「词法没命中」那条断言显式传 `semantic=False`；其余断言全过。
+- 历史背景：这一版是用户 2026-12-22 定下的方向——不想继续按条数归档，靠「全量 JOURNAL + 按需向量召回」找旧事。
+
 ## v0.9.1 — 2026-12-17
 
 ### JOURNAL 约定改为「最新在前」

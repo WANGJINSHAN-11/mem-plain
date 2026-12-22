@@ -271,7 +271,8 @@ try:
     assert "拒绝" in stale and "失效" in stale, stale
 
     # 取用反馈只进 feedback.jsonl，不污染记忆搜索
-    fb_search = call(42, "memory_search", {"query": "自检测试"})
+    # （显式关掉语义检索：这里验的是「词法检索没命中」这条路径）
+    fb_search = call(42, "memory_search", {"query": "自检测试", "semantic": False})
     assert "没找到" in fb_search, fb_search
 
     print("\n全部断言通过 ✅")

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memplain"
-version = "0.9.1"
+version = "0.10.0"
 description = "本地纯文本长期记忆 MCP 服务器：一份记忆目录，多个 AI 客户端共用（Cherry Studio / Claude Desktop / DeepSeek Harness）"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,6 +27,10 @@ classifiers = [
 ]
 dependencies = ["mcp>=2.3.0"]
 
+[project.optional-dependencies]
+# 语义检索（可选）：不装也能用，装了 memory_search 自动叠加向量相似度
+semantic = ["numpy>=1.24", "onnxruntime>=1.16", "tokenizers>=0.20,<1.0"]
+
 [project.urls]
 Homepage = "https://github.com/WANGJINSHAN-11/mem-plain"
 Repository = "https://github.com/WANGJINSHAN-11/mem-plain"
@@ -38,6 +42,7 @@ memplain = "memplain.server:main"
 memplain-brain = "memplain.brain:main"
 memplain-starmap = "memplain.starmap:main"
 memplain-curve = "memplain.curve:main"
+memplain-embed = "memplain.semantic:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["memplain"]
