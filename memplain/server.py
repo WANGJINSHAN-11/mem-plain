@@ -230,8 +230,8 @@ def memory_append(text: str, tags: list[str] | None = None, merge: bool = True) 
     "full=True 给整条原文。query 为空时只按 tag / 日期过滤 JOURNAL（= 列出某段时间的事）。"
     "tag 可写多个（逗号分隔），命中任一即可；after / before 用 YYYY-MM-DD（本地日期，含当天）。"
     "每条命中都带一个 [id: …] 标识（内容或行号变了会自动失效），取用后可回调 memory_feedback 回报。"
-    "排序 = 关键词命中 × 新近度 × tag × 取用反馈，再叠加语义相似度（装了向量模型时自动启用，"
-    "语义近但文字不同的条目也能被捞到；semantic=False 关掉）。"
+    "排序 = 关键词命中 × 新近度 × tag × 取用反馈；装了向量模型时，关键词一条都没命中"
+    "才用语义相似度兜底（词法有命中时不掺语义）；semantic=False 关掉。"
 ))
 def memory_search(
     query: str = "",

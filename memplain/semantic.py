@@ -13,10 +13,14 @@
   用 `memplain-embed download` 从 hf-mirror 下载（国内直连可达）。
 - 向量是派生缓存：<记忆目录>/.index/vectors.db（SQLite）；删掉会自动重建。
 - 增量：只给新条目算向量（按 entry_id 去重）；模型名变了整表重建。
-- 混合打分（index.py 里用）：
-  * 关键词已命中 → 语义只加分（最多 +2.5）
-  * 关键词未命中 → 余弦 >= SIM_MIN 才入选，分数 = cosine * SIM_SCALE
+- 兜底检索（index.py 里用，2026-12-22 压测后改成两段式）：
+  * 关键词有命中 → 不用语义（排序与纯词法 0.9.1 完全一致）
+  * 关键词一条都没命中 → 才用语义兜底：余弦 >= SIM_MIN 的条目入选，分数 = cosine * SIM_SCALE
   * 没有模型 / 模型加载失败 → sim_map 为空，行为与纯词法完全一致
+  * 为什么不再给关键词命中的条目加分：0.10.1 的 0.10.0 压测（144 题 / 30 万条）
+    里同模板的高相似噪声会把真答案顶下去（first 56→30、ok 136→51）。
+- 性能：线程数读环境变量 MEMPlAIN_EMB_THREADS（默认 min(8, CPU 核数)）；
+  向量矩阵按索引来源快照缓存在进程内，记忆没变时查询不重读 600MB。
 """
 
 from __future__ import annotations
@@ -77,7 +81,11 @@ class Embedder:
         self.tok.enable_padding(pad_id=0 if pad is None else int(pad), pad_token="[PAD]")
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        try:
+            n_threads = int(os.environ.get("MEMPlAIN_EMB_THREADS", "0") or 0)
+        except ValueError:
+            n_threads = 0
+        opts.intra_op_num_threads = n_threads if n_threads > 0 else min(8, os.cpu_count() or 2)
         self.sess = ort.InferenceSession(
             str(self._dir / "model.onnx"), opts, providers=["CPUExecutionProvider"])
         self.input_names = {i.name for i in self.sess.get_inputs()}
@@ -169,11 +177,26 @@ def _embed_texts(embedder: Embedder, texts: list[str], batch: int = 16) -> "obje
     return np.vstack(mats) if mats else np.zeros((0, embedder.dim), dtype=np.float32)
 
 
+_VEC_CACHE: dict[str, tuple] = {}   # root -> (sources_snapshot, ids, matrix)
+
+
 def ensure_vectors(store, embedder: Embedder) -> "tuple[list[str], object]":
-    """增量补齐向量，返回 (ids, matrix)（只返回 model==当前模型 的行）。"""
+    """增量补齐向量，返回 (ids, matrix)（只返回 model==当前模型 的行）。
+
+    进程内按索引来源快照缓存矩阵：记忆文件没变时直接返回，不重读 600MB 向量表
+    （30 万条时每查询一次 8.4s 的根源）。
+    """
     import numpy as np
+    from . import indexdb
 
     with _VEC_LOCK:
+        idx = indexdb.get_index(store)
+        idx.refresh()
+        fp = idx._sources_snapshot
+        key = str(store.root)
+        cached = _VEC_CACHE.get(key)
+        if cached is not None and cached[0] == fp:
+            return cached[1], cached[2]
         items = _corpus(store)
         db = _connect(store.root)
         try:
@@ -212,10 +235,13 @@ def ensure_vectors(store, embedder: Embedder) -> "tuple[list[str], object]":
 
     ids = [r[0] for r in rows2]
     if not rows2:
-        return ids, np.zeros((0, embedder.dim), dtype=np.float32)
-    mat = np.frombuffer(b"".join(r[1] for r in rows2), dtype=np.float32).reshape(
-        len(rows2), embedder.dim)
-    return ids, mat.copy()
+        mat = np.zeros((0, embedder.dim), dtype=np.float32)
+    else:
+        mat = np.frombuffer(b"".join(r[1] for r in rows2), dtype=np.float32).reshape(
+            len(rows2), embedder.dim).copy()
+    with _VEC_LOCK:
+        _VEC_CACHE[key] = (fp, ids, mat)
+    return ids, mat
 
 
 def similarities(store, embedder: Embedder, query: str) -> dict[str, float]:

@@ -45,7 +45,7 @@ memplain-embed build                  # 给当前记忆目录建/更新向量库
 ```
 
 模型在 `~/.memplain/models/bge-small-zh-v1.5/`，向量在 `<记忆目录>/.index/vectors.db`（派生缓存，删了会重建）。
-装好后 `memory_search` 自动混合「关键词 + 语义相似度」；`semantic=False` 可关掉。没有模型 / 没装依赖时静默退回纯词法，行为不变。
+装好后 `memory_search` 是**词法优先、语义兜底**：关键词有命中就按词法排序（不掺向量）；关键词一条都没命中时才用向量相似度捞。`semantic=False` 可关掉。没有模型 / 没装依赖时静默退回纯词法，行为不变。
 
 ## English quick start
 
@@ -189,7 +189,7 @@ python -m venv .venv
 | `memory_read(filename="FACT.md", tail=0, offset=0, limit=0)` | 读记忆文件；`tail=N` 读末尾 N 行（JOURNAL 最新在前，返回**最新 N 条**）；`offset`/`limit` 按行号读一段（读归档时最省 token）。可读 `FACT.md` / `FACT.detail.md` / `FACT.archive.md` / `JOURNAL.jsonl` / `JOURNAL.archive.jsonl` / `SOUL.md` / `USER.md` / `notes/<名称>.md` |
 | `memory_update(content)` | 整篇覆盖 `FACT.md`；**写入前自动备份** + **缩水保护** |
 | `memory_append(text, tags=[], merge=True)` | 往 `JOURNAL.jsonl` **最前面**写入一条事件（最新在前）；**默认「巩固」**：与今天某条相似度 ≥90% 就并进那条，不新增 |
-| `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True, include_notes=True, full=False, semantic=True)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层** + `notes/*.md`；有 query 时**按相关度排序**（整句命中/多词覆盖 × 复现次数 + 轻度新近度 + tag + 取用反馈），有语义模型时再叠加向量相似度（语义近但文字不同的也能捞到；`semantic=False` 关掉），默认每条只给**命中片段**（`full=True` 给整条原文）；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）与 `include_archive=False`。每条命中带 `[id: …]` 可回调反馈 |
+| `memory_search(query="", limit=20, tag="", after="", before="", include_archive=True, include_notes=True, full=False, semantic=True)` | 检索：主 `JOURNAL.jsonl` + **JOURNAL 归档事件** + 归档文件（`*.archive.md`）+ **FACT 资料层** + `notes/*.md`；有 query 时**按相关度排序**（整句命中/多词覆盖 × 复现次数 + 轻度新近度 + tag + 取用反馈），有语义模型且关键词一条都没命中时用向量相似度兜底；`semantic=False` 关掉，默认每条只给**命中片段**（`full=True` 给整条原文）；支持 tag / 日期过滤（`YYYY-MM-DD`，本地日期）与 `include_archive=False`。每条命中带 `[id: …]` 可回调反馈 |
 | `memory_recall(query="", limit=5, budget_chars=1800)` | **一步取回**：最相关的几条记忆原文（带 ID），按字符预算截断——开场 / 回答历史问题前先回忆用；要过滤、分页、片段就换 `memory_search` |
 | `memory_archive_journal(keep=600)` | **条数归档**：把 `JOURNAL.jsonl` 最老的条目搬进 `JOURNAL.archive.jsonl`（默认保留最新 600 条）；搬之前两个文件都先备份，按 `(ts, text[:80])` 去重，重复调用不会重复归档 |
 | `memory_stats()` | **记忆体检（只读）**：各文件体积/行数/条数、最后修改时间与距今天数、JOURNAL 首末时间与今日新增（到 600 条的 90% 会提醒）、备份占用、取用反馈摘要；超阈值给整理提示 |
@@ -278,7 +278,7 @@ memory-mcp/
 │   ├── store.py               存储层：路径解析、原子写、备份、追加、notes/、跨进程写锁
 │   ├── indexdb.py             派生索引（SQLite）：增量刷新、可删可重建、条目 ID 生成、切节
 │   ├── index.py               检索/摘要：打分、片段、render_search、digest、recall、ID 校验
-│   ├── semantic.py            可选语义检索层：bge-small-zh ONNX 嵌入 + 向量库 + 混合打分
+│   ├── semantic.py            可选语义检索层：bge-small-zh ONNX 嵌入 + 向量库 + 词法未命中时的语义兜底
 │   ├── feedback.py            取用反馈：feedback.jsonl 加锁追加、容错读取、统计
 │   ├── server.py              MCP 工具注册与参数校验（薄壳）
 │   ├── brain.py               记忆脑图：神经元视图 → 自包含 HTML
@@ -355,7 +355,7 @@ memplain-curve --write     # 写 curve.json，脑图会读它调亮度
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v0.10.1**（2026-12-22）：修了三个 bug（归档误去重、反馈 ID 跨行号失效、索引残留）；可选语义检索（bge-small-zh-v1.5 量化 ONNX，`memplain-embed` 下载/构建，混合排序，`semantic=False` 可关）。
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 **v0.10.2**（2026-12-22）：修了三个 bug（归档误去重、反馈 ID 跨行号失效、索引残留）；可选语义检索（bge-small-zh-v1.5 量化 ONNX，`memplain-embed` 下载/构建，词法优先、语义兜底，`semantic=False` 可关）；向量矩阵进程内缓存 + 线程数可配（`MEMPlAIN_EMB_THREADS`）。
 
 ## 许可
 

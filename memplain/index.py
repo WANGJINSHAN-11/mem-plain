@@ -194,14 +194,15 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
             continue
         low = e.get("low")
         haystack = "" if low is not None else e["text"] + " " + " ".join(e["tags"])
-        sim = sim_map.get(e["id"], 0.0) if sim_map else 0.0
-        sem_extra = max(0.0, sim - 0.30) * 5.0 if (sim_map and q) else 0.0
         sc = _score(q, terms, haystack, day=e["day"], tags=e["tags"], today=today,
-                    fb_weight=fb_weights.get(e["id"], 0.0), extra=sem_extra,
+                    fb_weight=fb_weights.get(e["id"], 0.0),
                     haystack_low=low, tag_l=e.get("tagl"))
         if sc is None:
-            # 纯语义命中：余弦够高才入选（词法没命中但意思近）
-            if sim_map and sim >= 0.42:
+            # 语义兜底：只有调用方传了 sim_map（词法完全没命中）才走这里
+            if sim_map and q:
+                sim = sim_map.get(e["id"], 0.0)
+                if sim < 0.42:
+                    continue
                 sc = sim * 10.0 + _recency_bonus(e["day"], today) * 0.5 + fb_weights.get(e["id"], 0.0)
             else:
                 continue
@@ -225,10 +226,22 @@ def _match_events(events: list[dict], *, q: str, terms: list[str], want_tags: li
 
 # ── 检索入口 ──────────────────────────────────────────────
 
+def _has_hits(res: SearchResult) -> bool:
+    return bool(res.events or res.archived_events or res.archive_lines
+                or res.detail_sections or res.note_lines)
+
+
 def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
            after: str = "", before: str = "", include_archive: bool = True,
            include_notes: bool = True, full: bool = False,
            semantic: bool = True) -> SearchResult:
+    """检索入口。
+
+    词法是主干：先跑一遍纯词法（排序与 0.9.1 完全一致）。
+    词法**一条都没命中**时才用语义兜底（cosine >= 0.42 的条目当候选）；
+    词法有命中时不掺语义——2026-12-22 的 0.10.1 压测证明混合打分会把
+    同模板的高相似噪声抬到真答案前面（first 56→30、ok 136→51）。
+    """
     q = (query or "").strip()
     ql = q.lower()
     terms = _query_terms(q)
@@ -239,101 +252,101 @@ def search(store: MemoryStore, query: str = "", limit: int = 20, tag: str = "",
 
     idx = indexdb.get_index(store)
     idx.refresh()
-
-    res = SearchResult(query=query or "")
     fb = _feedback_weights(store)
 
-    # 语义检索（可选）：没有模型 / 没装依赖就静默退回纯词法
-    sim_map: dict[str, float] = {}
-    if ql and semantic:
+    def run(sim_map: dict[str, float] | None) -> SearchResult:
+        res = SearchResult(query=query or "")
+        ev_all = idx.all_events(include_archive=include_archive)
+        res.total_events = sum(1 for e in ev_all if e["kind"] == "journal")
+        main_ev = [e for e in ev_all if e["kind"] == "journal"]
+        arch_ev = [e for e in ev_all if e["kind"] == "journal_archive"]
+
+        main_hits = _match_events(main_ev, q=ql, terms=terms, want_tags=want_tags,
+                                  d_after=d_after, d_before=d_before, limit=limit,
+                                  today=today, fb_weights=fb, sim_map=sim_map)
+        arch_hits = _match_events(arch_ev, q=ql, terms=terms, want_tags=want_tags,
+                                  d_after=d_after, d_before=d_before, limit=limit,
+                                  today=today, fb_weights=fb, sim_map=sim_map) if include_archive else []
+
+        if full:
+            for h in (*main_hits, *arch_hits):
+                h.snippet = h.text
+        res.events = main_hits
+        res.archived_events = arch_hits
+
+        # 归档文件（*.archive.md）：逐行匹配
+        if ql and include_archive:
+            for row in idx.all_lines("archive"):
+                line = row["text"]
+                sim = sim_map.get(row["id"], 0.0) if sim_map else 0.0
+                kw = ql in line.lower()
+                if not kw and sim < 0.42:
+                    continue
+                sc = _score(ql, terms, line, day=None, tags=[], today=today,
+                            fb_weight=fb.get(row["id"], 0.0))
+                if sc is None:
+                    sc = sim * 10.0
+                s = line.strip()
+                if len(s) > DEFAULT_NOTE_SNIPPET:
+                    s = s[:DEFAULT_NOTE_SNIPPET] + "…"
+                res.archive_lines.append(LineHit(row["file"], row["line"], s, id=row["id"], score=sc))
+            res.archive_lines.sort(key=lambda h: h.score, reverse=True)
+
+        # notes/*.md：逐行匹配
+        if ql and include_notes:
+            for row in idx.all_lines("note"):
+                line = row["text"]
+                sim = sim_map.get(row["id"], 0.0) if sim_map else 0.0
+                kw = ql in line.lower()
+                if not kw and sim < 0.42:
+                    continue
+                sc = _score(ql, terms, line, day=None, tags=[], today=today,
+                            fb_weight=fb.get(row["id"], 0.0))
+                if sc is None:
+                    sc = sim * 10.0
+                s = line.strip()
+                if len(s) > DEFAULT_NOTE_SNIPPET:
+                    s = s[:DEFAULT_NOTE_SNIPPET] + "…"
+                res.note_lines.append(LineHit(row["file"], row["line"], s, id=row["id"], score=sc))
+            res.note_lines.sort(key=lambda h: h.score, reverse=True)
+
+        # 小节（FACT.detail.md 等）：按节匹配
+        if ql:
+            for sec in idx.all_sections():
+                body = sec["body"]
+                sim = sim_map.get(sec["id"], 0.0) if sim_map else 0.0
+                kw = ql in body.lower()
+                if not kw and sim < 0.42:
+                    continue
+                sc = _score(ql, terms, sec["title"] + "\n" + body, day=None, tags=[],
+                            today=today, fb_weight=fb.get(sec["id"], 0.0),
+                            extra=1.0)
+                if sc is None:
+                    sc = sim * 10.0
+                snippet = next((ln.strip() for ln in body.splitlines() if ql in ln.lower()), "")
+                if not snippet:
+                    snippet = sec["title"]
+                if len(snippet) > 240:
+                    snippet = snippet[:240] + "…"
+                res.detail_sections.append(
+                    SectionHit(sec["title"], snippet, line=sec["line"], id=sec["id"],
+                               score=sc, name=sec["file"]))
+            res.detail_sections.sort(key=lambda h: h.score, reverse=True)
+
+        return res
+
+    res = run(None)
+    if ql and semantic and not _has_hits(res):
         try:
             from . import semantic as _sem
             emb = _sem.get_embedder()
             if emb is not None:
                 sim_map = _sem.similarities(store, emb, q)
-                res.semantic_used = bool(sim_map)
+                if sim_map:
+                    res = run(sim_map)
+                    res.semantic_used = True
         except Exception:
-            sim_map = {}
-
-    ev_all = idx.all_events(include_archive=include_archive)
-    res.total_events = sum(1 for e in ev_all if e["kind"] == "journal")
-    main_ev = [e for e in ev_all if e["kind"] == "journal"]
-    arch_ev = [e for e in ev_all if e["kind"] == "journal_archive"]
-
-    main_hits = _match_events(main_ev, q=ql, terms=terms, want_tags=want_tags,
-                              d_after=d_after, d_before=d_before, limit=limit,
-                              today=today, fb_weights=fb, sim_map=sim_map)
-    arch_hits = _match_events(arch_ev, q=ql, terms=terms, want_tags=want_tags,
-                              d_after=d_after, d_before=d_before, limit=limit,
-                              today=today, fb_weights=fb, sim_map=sim_map) if include_archive else []
-
-    if full:
-        for h in (*main_hits, *arch_hits):
-            h.snippet = h.text
-    res.events = main_hits
-    res.archived_events = arch_hits
-
-    # 归档文件（*.archive.md）：逐行匹配
-    if ql and include_archive:
-        for row in idx.all_lines("archive"):
-            line = row["text"]
-            sim = sim_map.get(row["id"], 0.0) if sim_map else 0.0
-            kw = ql in line.lower()
-            if not kw and sim < 0.42:
-                continue
-            sc = _score(ql, terms, line, day=None, tags=[], today=today,
-                        fb_weight=fb.get(row["id"], 0.0),
-                        extra=(max(0.0, sim - 0.30) * 5.0 if (kw and sim_map) else 0.0))
-            if sc is None:
-                sc = sim * 10.0
-            s = line.strip()
-            if len(s) > DEFAULT_NOTE_SNIPPET:
-                s = s[:DEFAULT_NOTE_SNIPPET] + "…"
-            res.archive_lines.append(LineHit(row["file"], row["line"], s, id=row["id"], score=sc))
-        res.archive_lines.sort(key=lambda h: h.score, reverse=True)
-
-    # notes/*.md：逐行匹配
-    if ql and include_notes:
-        for row in idx.all_lines("note"):
-            line = row["text"]
-            sim = sim_map.get(row["id"], 0.0) if sim_map else 0.0
-            kw = ql in line.lower()
-            if not kw and sim < 0.42:
-                continue
-            sc = _score(ql, terms, line, day=None, tags=[], today=today,
-                        fb_weight=fb.get(row["id"], 0.0),
-                        extra=(max(0.0, sim - 0.30) * 5.0 if (kw and sim_map) else 0.0))
-            if sc is None:
-                sc = sim * 10.0
-            s = line.strip()
-            if len(s) > DEFAULT_NOTE_SNIPPET:
-                s = s[:DEFAULT_NOTE_SNIPPET] + "…"
-            res.note_lines.append(LineHit(row["file"], row["line"], s, id=row["id"], score=sc))
-        res.note_lines.sort(key=lambda h: h.score, reverse=True)
-
-    # 小节（FACT.detail.md 等）：按节匹配
-    if ql:
-        for sec in idx.all_sections():
-            body = sec["body"]
-            sim = sim_map.get(sec["id"], 0.0) if sim_map else 0.0
-            kw = ql in body.lower()
-            if not kw and sim < 0.42:
-                continue
-            sc = _score(ql, terms, sec["title"] + "\n" + body, day=None, tags=[],
-                        today=today, fb_weight=fb.get(sec["id"], 0.0),
-                        extra=1.0 + (max(0.0, sim - 0.30) * 5.0 if (kw and sim_map) else 0.0))
-            if sc is None:
-                sc = sim * 10.0
-            snippet = next((ln.strip() for ln in body.splitlines() if ql in ln.lower()), "")
-            if not snippet:
-                snippet = sec["title"]
-            if len(snippet) > 240:
-                snippet = snippet[:240] + "…"
-            res.detail_sections.append(
-                SectionHit(sec["title"], snippet, line=sec["line"], id=sec["id"],
-                           score=sc, name=sec["file"]))
-        res.detail_sections.sort(key=lambda h: h.score, reverse=True)
-
+            pass
     return res
 
 
@@ -408,7 +421,7 @@ def render_search(res: SearchResult, limit: int = 20, tag: str = "",
             out.append(f"[{h.name}:{h.line}] {h.text}  [id: {h.id}]")
 
     if res.semantic_used:
-        out.append("（本次检索含语义匹配：关键词命中与向量相似度混合排序）")
+        out.append("（本次检索含语义匹配：关键词没命中，以上结果由向量相似度兜底选出）")
 
     if any(h.id for h in res.events) or any(h.id for h in res.archived_events) \
             or any(h.id for h in res.archive_lines) or any(h.id for h in res.detail_sections) \
