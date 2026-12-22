@@ -39,7 +39,8 @@ _ID_CODES = {
 }
 
 # .index/memory.db 的 schema 版本：结构变了就 +1，旧库会自动删表重建（纯缓存，删了不心疼）
-SCHEMA_VERSION = 1
+# v2：条目 ID 去掉行号（v1 → v2），旧库里存的是 v1 ID，必须重建
+SCHEMA_VERSION = 2
 
 
 def _fingerprint(text: str) -> str:
