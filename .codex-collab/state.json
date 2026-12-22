@@ -1,7 +1,0 @@
-{
-  "session_id": "01a27951-cd1d-74b0-b968-6fc6a6f7b46d",
-  "cwd": "D:\\workspace\\mem-plain",
-  "task": "任务：给 memplain 补上知识工程闭环的第四环「取用反馈」。\n\n背景：memplain 是一个 MCP server（Python 包 memplain，仓库在 D:\\workspace\\mem-plain）：记忆是纯文本五文件（SOUL/USER/FACT/JOURNAL 等），已有工具 memory_read/update/append/search/archive_journal/stats/brain/digest。知识工程闭环 = 蒸馏(append) → 固化(update) → 取用(search) → 反馈。当前只做到「取用」，不知道哪些条目被用上、哪些没用上。\n\n目标：实现「取用反馈」：\n1. memory_search 的每条结果要带稳定可引用的 id（JOURNAL 用时间戳 + 类型/行号；FACT/detail/archive 用文件名 + 行号或段落锚点），让调用方能引用。\n2. 新增 MCP 工具 memory_feedback：接受 id/ids、verdict（used/modified/unused）、可选 note/query，追加写入记忆目录下 feedback.jsonl（一行一条），不改任何记忆正文。需处理 id 不存在（拒绝并给出提示），以及 feedback.jsonl 并发/损坏容错。\n3. memory_stats 里给出取用反馈摘要（多少条 used/modified/unused、最近反馈时间）。\n4. 纯标准库，不引入新依赖；保持现有工具行为不变（向后兼容）。\n5. _test.py 加测试覆盖新功能；README.md/CHANGELOG.md 更新（工具说明和示例）。\n\n你是规划者（只读）：请阅读仓库相关文件（memplain/server.py、memplain/index.py、memplain/store.py、stats 相关、_test.py、README.md、CHANGELOG.md、pyproject.toml）后，给出分步实现计划：改哪些文件、改动点、数据结构、id 格式、测试点、风险点。",
-  "created_at": "2026-12-15 18:56:16",
-  "updated_at": "2026-12-15 18:56:16"
-}
